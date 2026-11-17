@@ -165,119 +165,15 @@
         </el-card>
       </div>
 
-      <!-- 右侧：属性面板（交付 B） -->
+      <!-- 右侧：要求条目面板（TASK-CMP-ITEMS-01 正式 54 条目目录，替换原演示属性面板） -->
       <div class="cmp-side">
-        <el-card shadow="never" class="cmp-card">
-          <div slot="header" class="cmp-card-header">
-            <span>属性填充</span>
-            <el-tag size="mini" type="warning">演示绑定（未接入业务对象）</el-tag>
-          </div>
-          <div class="cmp-field">
-            <div class="cmp-field-label">属性定义</div>
-            <el-select v-model="selectedPropertyId" size="small" placeholder="选择演示属性定义" style="width: 100%">
-              <el-option
-                v-for="def in propertyDefinitions"
-                :key="def.propertyId"
-                :label="def.label + '（' + def.propertyId + ' / ' + def.businessObjectId + '）'"
-                :value="def.propertyId"
-              />
-            </el-select>
-          </div>
-          <div class="cmp-field">
-            <div class="cmp-field-label">选择章节</div>
-            <el-tree
-              ref="checkTree"
-              :data="sectionTree"
-              node-key="id"
-              show-checkbox
-              default-expand-all
-              :props="{ label: 'label', children: 'children' }"
-            />
-            <el-checkbox v-model="includeDescendants" class="cmp-field-checkbox">含子章节</el-checkbox>
-          </div>
-          <div class="cmp-actions">
-            <el-button size="small" type="primary" :disabled="!canPreview" @click="previewValues">预览填充值</el-button>
-            <el-button size="small" type="success" :disabled="!canPreview" @click="saveValues">保存</el-button>
-          </div>
-          <el-alert v-if="propertyError" :title="propertyError" type="error" :closable="false" show-icon class="cmp-inline-alert" />
-          <el-alert
-            v-if="saveResult"
-            type="success"
-            :closable="false"
-            show-icon
-            class="cmp-inline-alert"
-            :title="'已保存 versionNo=' + saveResult.versionNo + '，valueSha256=' + (saveResult.valueSha256 || '-')"
-          />
-
-          <div v-if="previewValue" class="cmp-value-view">
-            <div class="cmp-field-label">预览（只读，itemCount={{ previewValue.itemCount }}）</div>
-            <div v-for="(item, ii) in previewValue.items" :key="'pv' + ii" class="cmp-value-item">
-              <div class="cmp-block-meta">
-                <el-tag size="mini" :type="blockTypeTag(item.type)">{{ blockTypeLabel(item.type) }}</el-tag>
-                <span class="cmp-source-chip">section: {{ item.sectionId }}</span>
-                <span class="cmp-source-chip">block: {{ item.blockId }}</span>
-                <span class="cmp-source-chip">page: {{ item.page }}</span>
-              </div>
-              <p v-if="item.type === 'text'" class="cmp-text">{{ item.text }}</p>
-              <el-table
-                v-else-if="item.type === 'table'"
-                :data="tableRows(item.rows)"
-                size="mini"
-                border
-                class="cmp-table"
-              >
-                <el-table-column v-for="ci in tableColCount(item.rows)" :key="ci" :label="'列' + ci">
-                  <template slot-scope="scope">{{ scope.row[ci - 1] }}</template>
-                </el-table-column>
-              </el-table>
-              <div v-else-if="item.type === 'image'" class="cmp-image">
-                <img v-if="assetUrl(item.assetId)" :src="assetUrl(item.assetId)" alt="属性图片" />
-                <span v-else class="cmp-muted">图片加载中…</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="cmp-field">
-            <div class="cmp-field-label">已保存版本</div>
-            <el-button size="mini" :disabled="!selectedDefinition" @click="loadSavedValues">刷新列表</el-button>
-            <div v-for="sv in savedValues" :key="sv.id" class="cmp-saved-item">
-              <div class="cmp-block-meta">
-                <span class="cmp-job-meta">versionNo: {{ sv.versionNo }}</span>
-                <span class="cmp-job-meta">{{ formatTime(sv.createdAt) }}</span>
-                <span class="cmp-job-meta">sha256: {{ truncateSha(sv.valueSha256) }}</span>
-                <el-button type="text" size="mini" @click="showSavedValue(sv)">查看</el-button>
-              </div>
-            </div>
-          </div>
-
-          <div v-if="savedValueView" class="cmp-value-view">
-            <div class="cmp-field-label">版本 {{ savedValueView.versionNo }} 存储值（只读，重开一致性核验）</div>
-            <div v-for="(item, ii) in savedValueView.items" :key="'sv' + ii" class="cmp-value-item">
-              <div class="cmp-block-meta">
-                <el-tag size="mini" :type="blockTypeTag(item.type)">{{ blockTypeLabel(item.type) }}</el-tag>
-                <span class="cmp-source-chip">section: {{ item.sectionId }}</span>
-                <span class="cmp-source-chip">block: {{ item.blockId }}</span>
-                <span class="cmp-source-chip">page: {{ item.page }}</span>
-                <el-button type="text" size="mini" @click="viewSourcePage(item.page)">查看原文第 {{ item.page }} 页</el-button>
-              </div>
-              <p v-if="item.type === 'text'" class="cmp-text">{{ item.text }}</p>
-              <el-table
-                v-else-if="item.type === 'table'"
-                :data="tableRows(item.rows)"
-                size="mini"
-                border
-                class="cmp-table"
-              >
-                <el-table-column v-for="ci in tableColCount(item.rows)" :key="ci" :label="'列' + ci">
-                  <template slot-scope="scope">{{ scope.row[ci - 1] }}</template>
-                </el-table-column>
-              </el-table>
-              <div v-else-if="item.type === 'image'" class="cmp-image">
-                <img v-if="assetUrl(item.assetId)" :src="assetUrl(item.assetId)" alt="属性图片" />
-              </div>
-            </div>
-          </div>
-        </el-card>
+        <requirement-panel
+          :document-id="documentId"
+          :section-tree="sectionTree"
+          :structure-identity="resultIdentity"
+          @reload-structure="loadStructure"
+          @locate-source="onPanelLocateSource"
+        />
       </div>
     </div>
   </div>
@@ -287,12 +183,14 @@
 import cmpApi from '@/api/cmp/request'
 import { jobDisplay, shouldPoll, canStartParse, canCancel, resultGate, truncateSha, formatBytes } from '@/api/cmp/state'
 import { createPollingController } from '@/api/cmp/polling'
-import { buildPropertyPayload, createIdempotencyKeySession } from '@/api/cmp/payload'
+import { createIdempotencyKeySession } from '@/api/cmp/payload'
 import { appendPageFragment } from '@/api/cmp/range'
-import { DEMO_BINDING, propertyDefinitions } from './propertyDefinitions'
+import { identityFromStructure } from '@/api/cmp/requirements'
+import RequirementPanel from './components/RequirementPanel'
 
 export default {
   name: 'CmpDocumentDetail',
+  components: { RequirementPanel },
   data() {
     return {
       documentId: this.$route.params.documentId,
@@ -313,22 +211,13 @@ export default {
       structureLoadError: '',
       structureLoadErrorKind: '',
       currentSectionId: null,
+      // 浏览结构时的结果身份（契约 §4：预览/保存原样带回，缺失则由服务端拒绝）
+      resultIdentity: null,
       // 原件回查
       sourceUrl: '',
       sourcePage: 0,
       sourceObjectUrl: '',
-      assetUrls: {},
-      // 属性面板
-      DEMO_BINDING: DEMO_BINDING,
-      propertyDefinitions: propertyDefinitions,
-      selectedPropertyId: '',
-      includeDescendants: false,
-      propertyError: '',
-      propertyInFlight: false,
-      previewValue: null,
-      saveResult: null,
-      savedValues: [],
-      savedValueView: null
+      assetUrls: {}
     }
   },
   computed: {
@@ -407,16 +296,6 @@ export default {
       list.sort((a, b) => (a.order || 0) - (b.order || 0))
       return list
     },
-    selectedDefinition() {
-      return this.propertyDefinitions.find(d => d.propertyId === this.selectedPropertyId) || null
-    },
-    checkedSectionIds() {
-      if (!this.$refs.checkTree) return []
-      return this.$refs.checkTree.getCheckedKeys()
-    },
-    canPreview() {
-      return !!this.selectedDefinition && this.checkedSectionIds.length > 0 && !this.propertyInFlight
-    }
   },
   watch: {
     resultAvailableNow(available) {
@@ -450,12 +329,6 @@ export default {
   methods: {
     truncateSha,
     formatBytes,
-    formatTime(value) {
-      if (!value) return '-'
-      const d = new Date(value)
-      if (isNaN(d.getTime())) return String(value)
-      return d.toLocaleString()
-    },
     async loadDocument() {
       this.pageLoading = true
       this.documentError = ''
@@ -556,6 +429,8 @@ export default {
         if (res.ok) {
           this.structure = res.data.structure || null
           this.documentWarnings = (res.data && res.data.warnings) || []
+          // 契约 §4：捕获浏览结构时的结果身份，预览/保存由 RequirementPanel 原样带回
+          this.resultIdentity = identityFromStructure(res.data)
           this.ensureSectionImages()
         } else {
           this.structureLoadError = '[' + res.kind + '] ' + res.message
@@ -608,6 +483,11 @@ export default {
         if (b.type === 'image' && b.assetId) this.ensureAsset(b.assetId)
       }
     },
+    /** 复核 P2-3：面板来源回查 → 打开不可变原 PDF 对应页码（复用既有实现）。 */
+    onPanelLocateSource (locator) {
+      if (!locator || !locator.page) return
+      this.viewSourcePage(locator.page)
+    },
     async viewSourcePage(page) {
       if (!page) return
       const res = await cmpApi.getSource(this.documentId)
@@ -624,76 +504,6 @@ export default {
     closeSourceViewer() {
       this.sourceUrl = ''
       this.sourcePage = 0
-    },
-    buildPayload() {
-      return buildPropertyPayload({
-        propertyId: this.selectedDefinition.propertyId,
-        businessObjectId: this.selectedDefinition.businessObjectId,
-        sectionIds: this.checkedSectionIds,
-        includeDescendants: this.includeDescendants
-      })
-    },
-    async previewValues() {
-      if (!this.canPreview) return
-      this.propertyInFlight = true
-      this.propertyError = ''
-      try {
-        const res = await cmpApi.previewPropertyValues(this.documentId, this.buildPayload())
-        if (res.ok) {
-          this.previewValue = res.data.value || { items: [] }
-          this.previewValue.itemCount = res.data.itemCount
-          this.ensureValueImages(this.previewValue.items)
-        } else {
-          this.propertyError = '[' + res.kind + '] ' + res.message
-        }
-      } catch (e) {
-        this.propertyError = '预览异常：' + e.message
-      } finally {
-        this.propertyInFlight = false
-      }
-    },
-    async saveValues() {
-      if (!this.canPreview) return
-      this.propertyInFlight = true
-      this.propertyError = ''
-      try {
-        const res = await cmpApi.savePropertyValues(this.documentId, this.buildPayload())
-        if (res.ok) {
-          this.saveResult = res.data
-          await this.loadSavedValues()
-        } else {
-          this.propertyError = '[' + res.kind + '] ' + res.message
-        }
-      } catch (e) {
-        this.propertyError = '保存异常：' + e.message
-      } finally {
-        this.propertyInFlight = false
-      }
-    },
-    async loadSavedValues() {
-      if (!this.selectedDefinition) return
-      const res = await cmpApi.listPropertyValues(this.documentId, {
-        businessObjectId: this.selectedDefinition.businessObjectId,
-        propertyId: this.selectedDefinition.propertyId
-      })
-      if (res.ok) {
-        this.savedValues = Array.isArray(res.data) ? res.data : []
-      } else {
-        this.propertyError = '[' + res.kind + '] ' + res.message
-      }
-    },
-    showSavedValue(saved) {
-      const value = saved.value || { items: [] }
-      this.savedValueView = {
-        versionNo: saved.versionNo,
-        items: Array.isArray(value.items) ? value.items : []
-      }
-      this.ensureValueImages(this.savedValueView.items)
-    },
-    ensureValueImages(items) {
-      for (const item of (items || [])) {
-        if (item.type === 'image' && item.assetId) this.ensureAsset(item.assetId)
-      }
     },
     revokeObjectUrls() {
       if (this.sourceObjectUrl && typeof URL !== 'undefined') URL.revokeObjectURL(this.sourceObjectUrl)

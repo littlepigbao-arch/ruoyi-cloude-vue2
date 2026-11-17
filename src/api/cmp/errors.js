@@ -22,10 +22,25 @@ function ok (data) {
 // 依据 HTTP 状态 + 业务 code（RuoYi AjaxResult 的 code 字段）判别错误种类。
 // 注意：业务 code 与 HTTP 状态在网关层可能一致（404/409/422/502/503/504），
 // 但 409 需要按业务码细分（RESULT_* vs IDEMPOTENCY_CONFLICT/CANCEL_NOT_ALLOWED）。
+// 复核 P2-2：控制器真实响应形如
+//   {"code":409,"msg":"RESULT_VERSION_CONFLICT: result changed","data":null}
+// 此时 code 是 HTTP 状态，**机器业务码在 msg 开头**。若不解析出来，
+// 面板永远拿不到 RESULT_VERSION_CONFLICT，版本冲突锁不会触发。
+const MACHINE_CODE_RE = /^\s*([A-Z][A-Z0-9_]{2,40})\s*:/
+
+function messageCode (message) {
+  const m = MACHINE_CODE_RE.exec(String(message || ''))
+  return m ? m[1] : null
+}
+
 function classifyHttp (input) {
   const httpStatus = (input && typeof input.httpStatus === 'number') ? input.httpStatus : 0
-  const businessCode = input && input.businessCode != null ? String(input.businessCode) : null
+  let businessCode = input && input.businessCode != null ? String(input.businessCode) : null
   const message = (input && input.message) ? String(input.message) : '请求失败'
+  // code 与 HTTP 状态相同（纯数字）时视为"没有业务码"，改从 msg 前缀解析
+  if (!businessCode || /^[0-9]{3}$/.test(businessCode)) {
+    businessCode = messageCode(message)
+  }
 
   // 无 HTTP 响应（断网 / DNS / CORS / 超时）：NETWORK
   if (!httpStatus) {
@@ -45,6 +60,10 @@ function classifyHttp (input) {
     // RESULT_NOT_READY / RESULT_UNAVAILABLE 均表示"暂无正式结果可展示"（契约 §4.3 / §6 A7）
     if (businessCode === 'RESULT_NOT_READY' || businessCode === 'RESULT_UNAVAILABLE') {
       return { ok: false, code: businessCode, message: message, httpStatus: httpStatus, kind: KINDS.NOT_READY }
+    }
+    // 复核 P2-2：结果版本冲突必须带出机器码，供面板锁定并要求重载
+    if (businessCode === 'RESULT_VERSION_CONFLICT') {
+      return { ok: false, code: 'RESULT_VERSION_CONFLICT', message: message, httpStatus: httpStatus, kind: KINDS.CONFLICT }
     }
     return { ok: false, code: businessCode || 'CONFLICT', message: message, httpStatus: httpStatus, kind: KINDS.CONFLICT }
   }

@@ -1,32 +1,8 @@
-// CMP 属性定义 —— 演示绑定清单（契约 §9：现有属性清单未接入业务库，
-// B 交付先提供只读示例定义并标注"演示绑定"；正式 propertyId/businessObjectId
-// 由用户提供后替换本文件）。
+// CMP 属性定义 —— TASK-CMP-ITEMS-01 起正式目录由后端单一来源提供：
+// GET /v1/requirement-catalog（契约 §1：9 分类 54 条目，前端不维护常量副本）。
+// 原演示绑定清单（DEMO_BINDING / BO-DEMO-* / propertyDefinitions）已移除，
+// 54 条目面板见 ./components/RequirementPanel.vue。
+// 本文件仅保留说明，不再导出任何演示常量，禁止重新引入前端硬编码定义。
 'use strict'
 
-const DEMO_BINDING = true
-
-const propertyDefinitions = [
-  {
-    propertyId: 'PROP-TITLE',
-    businessObjectId: 'BO-DEMO-001',
-    label: '文档标题（演示）',
-    remark: '取章节正文的文本块装配'
-  },
-  {
-    propertyId: 'PROP-SUMMARY-TABLE',
-    businessObjectId: 'BO-DEMO-001',
-    label: '摘要表格（演示）',
-    remark: '取选中章节内的表格块装配'
-  },
-  {
-    propertyId: 'PROP-FIGURES',
-    businessObjectId: 'BO-DEMO-002',
-    label: '插图清单（演示）',
-    remark: '取选中章节内的图片块装配'
-  }
-]
-
-module.exports = {
-  DEMO_BINDING: DEMO_BINDING,
-  propertyDefinitions: propertyDefinitions
-}
+module.exports = {}

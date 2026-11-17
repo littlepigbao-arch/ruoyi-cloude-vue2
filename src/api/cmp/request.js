@@ -147,6 +147,49 @@ export function listPropertyValues (documentId, params) {
   })
 }
 
+
+// ---------------- 正式条目（TASK-CMP-ITEMS-01） ----------------
+
+export function getRequirementCatalog () {
+  return requestJson({ method: 'get', url: '/v1/requirement-catalog' })
+}
+
+export function getRequirementValues (documentId) {
+  return requestJson({
+    method: 'get',
+    url: '/v1/documents/' + encodeURIComponent(documentId) + '/requirement-values'
+  })
+}
+
+export function getPropertyValue (documentId, valueId) {
+  return requestJson({
+    method: 'get',
+    url: '/v1/documents/' + encodeURIComponent(documentId) + '/property-values/' + encodeURIComponent(valueId)
+  })
+}
+
+export function getPropertyValueAsset (documentId, valueId, assetId) {
+  return requestBlob({
+    method: 'get',
+    url: '/v1/documents/' + encodeURIComponent(documentId) + '/property-values/' +
+      encodeURIComponent(valueId) + '/assets/' + encodeURIComponent(assetId)
+  })
+}
+
+
+/** 预览同版本资产（复核 P1-2(3)）：必须携带预览响应里的 resultIdentity。 */
+export function getResultAsset (documentId, assetId, identity) {
+  const id = identity || {}
+  const q = '?jobId=' + encodeURIComponent(id.jobId || '') +
+    '&attemptNo=' + encodeURIComponent(id.attemptNo === undefined ? '' : id.attemptNo) +
+    '&manifestSha256=' + encodeURIComponent(id.manifestSha256 || '')
+  return requestBlob({
+    method: 'get',
+    url: '/v1/documents/' + encodeURIComponent(documentId) + '/result-assets/' +
+      encodeURIComponent(assetId) + q
+  })
+}
+
 export default {
   listDocuments,
   getDocument,
@@ -159,5 +202,10 @@ export default {
   getSource,
   previewPropertyValues,
   savePropertyValues,
-  listPropertyValues
+  listPropertyValues,
+  getRequirementCatalog,
+  getRequirementValues,
+  getPropertyValue,
+  getPropertyValueAsset,
+  getResultAsset
 }
