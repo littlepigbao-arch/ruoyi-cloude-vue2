@@ -5,6 +5,8 @@ Vue.use(Router)
 
 /* Layout */
 import Layout from '@/layout'
+/* CMP 路由（工作台由 sys_menu 下发；此处仅注册详情页等非菜单页面，见 ./cmp.js） */
+import cmpRoutes from './cmp'
 
 /**
  * Note: 路由配置项
@@ -117,7 +119,9 @@ export const constantRoutes = [
         meta: { title: '个人中心', icon: 'user' }
       }
     ]
-  }
+  },
+  // ===== CMP 非菜单页面（详情页等，hidden:true；工作台经 sys_menu 由后端下发） =====
+  ...cmpRoutes
 ]
 
 // 动态路由，基于用户权限动态去加载

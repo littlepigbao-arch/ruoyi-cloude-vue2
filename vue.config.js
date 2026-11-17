@@ -92,6 +92,19 @@ module.exports = {
     open: true,
     proxy: {
       // detail: https://cli.vuejs.org/config/#devserver-proxy
+      // ===== CMP 专用开发代理（契约 §1）：/dev-api/cmp → http://127.0.0.1:9302/v1 =====
+      // 必须位于通用 /dev-api 规则之前，避免 CMP 请求被先匹配改写到 8080 网关。
+      // 仅此条覆盖 CMP；其余 /dev-api/** 仍走既有 localhost:8080 规则，原规则不动。
+      // 注：pathRewrite 只剥前缀不改写为 /v1——浏览器请求已含 /v1（客户端 baseURL+/v1/**），
+      //     剥 /dev-api/cmp 后即为 /v1/**，与契约三列映射表"后端收到 /v1/documents"一致，
+      //     避免 /v1/v1 双重前缀。
+      [process.env.VUE_APP_BASE_API + '/cmp']: {
+        target: 'http://127.0.0.1:9302',
+        changeOrigin: true,
+        pathRewrite: {
+          ['^' + process.env.VUE_APP_BASE_API + '/cmp']: ''
+        }
+      },
       [process.env.VUE_APP_BASE_API]: {
         target: `http://localhost:8080`,
         changeOrigin: true,

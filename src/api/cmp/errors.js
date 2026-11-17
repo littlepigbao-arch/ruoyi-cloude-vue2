@@ -1,0 +1,98 @@
+// CMP 错误分类（纯逻辑，无 axios / DOM 依赖，可被 Node .cjs 测试直接 require）。
+// 契约依据：docs/ai-collab/cmp-mvp-01/CONTRACT.md §6（业务失败 code 400/404/409/422/502/503/504）
+// 与 §8 任务书要求的页面可渲染错误种类：
+//   NOT_FOUND | NOT_READY | INTEGRITY | CONFLICT | VALIDATION | UNKNOWN_SYNC | NETWORK | SERVER
+'use strict'
+
+const KINDS = Object.freeze({
+  NOT_FOUND: 'NOT_FOUND',
+  NOT_READY: 'NOT_READY',
+  INTEGRITY: 'INTEGRITY',
+  CONFLICT: 'CONFLICT',
+  VALIDATION: 'VALIDATION',
+  UNKNOWN_SYNC: 'UNKNOWN_SYNC',
+  NETWORK: 'NETWORK',
+  SERVER: 'SERVER'
+})
+
+function ok (data) {
+  return { ok: true, data: data }
+}
+
+// 依据 HTTP 状态 + 业务 code（RuoYi AjaxResult 的 code 字段）判别错误种类。
+// 注意：业务 code 与 HTTP 状态在网关层可能一致（404/409/422/502/503/504），
+// 但 409 需要按业务码细分（RESULT_* vs IDEMPOTENCY_CONFLICT/CANCEL_NOT_ALLOWED）。
+function classifyHttp (input) {
+  const httpStatus = (input && typeof input.httpStatus === 'number') ? input.httpStatus : 0
+  const businessCode = input && input.businessCode != null ? String(input.businessCode) : null
+  const message = (input && input.message) ? String(input.message) : '请求失败'
+
+  // 无 HTTP 响应（断网 / DNS / CORS / 超时）：NETWORK
+  if (!httpStatus) {
+    return { ok: false, code: businessCode || 'NETWORK_ERROR', message: message, httpStatus: 0, kind: KINDS.NETWORK }
+  }
+
+  // 404：文档 / 任务 / 资产不存在
+  if (httpStatus === 404) {
+    return { ok: false, code: businessCode || 'NOT_FOUND', message: message, httpStatus: httpStatus, kind: KINDS.NOT_FOUND }
+  }
+
+  // 409：结果类错误细分，其余按冲突处理
+  if (httpStatus === 409) {
+    if (businessCode === 'RESULT_INTEGRITY') {
+      return { ok: false, code: 'RESULT_INTEGRITY', message: message, httpStatus: httpStatus, kind: KINDS.INTEGRITY }
+    }
+    // RESULT_NOT_READY / RESULT_UNAVAILABLE 均表示"暂无正式结果可展示"（契约 §4.3 / §6 A7）
+    if (businessCode === 'RESULT_NOT_READY' || businessCode === 'RESULT_UNAVAILABLE') {
+      return { ok: false, code: businessCode, message: message, httpStatus: httpStatus, kind: KINDS.NOT_READY }
+    }
+    return { ok: false, code: businessCode || 'CONFLICT', message: message, httpStatus: httpStatus, kind: KINDS.CONFLICT }
+  }
+
+  // 参数校验类（含上传过大 / Range 不可满足）
+  if (httpStatus === 400 || httpStatus === 413 || httpStatus === 416 || httpStatus === 422) {
+    return { ok: false, code: businessCode || 'VALIDATION', message: message, httpStatus: httpStatus, kind: KINDS.VALIDATION }
+  }
+
+  // 网关 / 上游同步失败（Python 侧 5xx、超时、断网）→ 对应 sync_state=UNKNOWN 的"待核对"语义
+  if (httpStatus === 502 || httpStatus === 503 || httpStatus === 504) {
+    return { ok: false, code: businessCode || 'UPSTREAM_UNAVAILABLE', message: message, httpStatus: httpStatus, kind: KINDS.UNKNOWN_SYNC }
+  }
+
+  // 其余 5xx / 未识别状态
+  return { ok: false, code: businessCode || ('HTTP_' + httpStatus), message: message, httpStatus: httpStatus, kind: KINDS.SERVER }
+}
+
+// 把 axios 错误（或任意 {response,request,message} 形状）规范化为页面可渲染结果。
+// 支持 blob 响应（PDF/图片）中的 JSON 错误体：异步读取后解析。
+async function classifyAxiosError (err) {
+  if (!err) {
+    return classifyHttp({ httpStatus: 0, message: '未知错误' })
+  }
+  const response = err.response
+  if (!response) {
+    // 断网 / 超时（ECONNABORTED 等）
+    return classifyHttp({ httpStatus: 0, message: err.message || '网络错误' })
+  }
+  const httpStatus = response.status || 0
+  let data = response.data
+  // blob 错误体：先读文本再按 JSON envelope 解析
+  if (data && typeof Blob !== 'undefined' && data instanceof Blob && typeof data.text === 'function') {
+    try {
+      const text = await data.text()
+      data = JSON.parse(text)
+    } catch (e) {
+      data = null
+    }
+  }
+  const businessCode = data && (data.code !== undefined) ? String(data.code) : null
+  const message = (data && data.msg) || err.message || '请求失败'
+  return classifyHttp({ httpStatus: httpStatus, businessCode: businessCode, message: message })
+}
+
+module.exports = {
+  KINDS: KINDS,
+  ok: ok,
+  classifyHttp: classifyHttp,
+  classifyAxiosError: classifyAxiosError
+}
