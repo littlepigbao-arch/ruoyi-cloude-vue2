@@ -14,6 +14,11 @@ const instance = axios.create({
   timeout: 10000
 })
 
+// 预览/保存要对整份结果做全量字节核验（manifest + structure + 逐资产实算 SHA），
+// 耗时随资产数线性增长（30 页样本 36 个资产实测 ~12s）。沿用上传的 120s 上限，
+// 否则前端 10s 先超时、后端已落库，用户会看到"超时"但版本已增加。
+const RESULT_VERIFY_TIMEOUT_MS = 120000
+
 instance.interceptors.request.use(config => {
   const token = getToken()
   if (token) {
@@ -123,7 +128,8 @@ export function previewPropertyValues (documentId, payload) {
   return requestJson({
     method: 'post',
     url: '/v1/documents/' + encodeURIComponent(documentId) + '/property-values/preview',
-    data: payload
+    data: payload,
+    timeout: RESULT_VERIFY_TIMEOUT_MS
   })
 }
 
@@ -131,7 +137,8 @@ export function savePropertyValues (documentId, payload) {
   return requestJson({
     method: 'post',
     url: '/v1/documents/' + encodeURIComponent(documentId) + '/property-values',
-    data: payload
+    data: payload,
+    timeout: RESULT_VERIFY_TIMEOUT_MS
   })
 }
 

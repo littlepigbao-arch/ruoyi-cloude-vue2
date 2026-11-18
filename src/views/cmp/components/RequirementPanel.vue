@@ -54,7 +54,7 @@
                 @click="selectItem(it)"
               >
                 <div class="cmp-req-item-head">
-                  <el-tag size="mini" :type="it.stateMeta.type">{{ it.stateMeta.label }}</el-tag>
+                  <el-tag size="mini" :type="stateMetaOf(it).type">{{ stateMetaOf(it).label }}</el-tag>
                   <span v-if="it.sourceMarked" class="cmp-req-star" title="原表星号标记">★</span>
                   <span class="cmp-req-label">{{ it.labelZh }}</span>
                   <el-button
@@ -79,7 +79,7 @@
     <el-card v-if="selectedItem" shadow="never" class="cmp-card">
       <div slot="header" class="cmp-card-header">
         <span>填充：{{ selectedItem.labelZh }}</span>
-        <el-tag size="mini" :type="selectedItem.stateMeta.type">{{ selectedItem.stateMeta.label }}</el-tag>
+        <el-tag size="mini" :type="stateMetaOf(selectedItem).type">{{ stateMetaOf(selectedItem).label }}</el-tag>
       </div>
       <el-alert
         v-if="!structureIdentity"
@@ -113,6 +113,7 @@
           check-strictly
           default-expand-all
           :props="{ label: 'label', children: 'children' }"
+          @check="onTreeCheck"
         />
         <el-checkbox v-model="includeDescendants" class="cmp-field-checkbox">含子章节</el-checkbox>
       </div>
@@ -121,6 +122,29 @@
         <el-button size="small" type="success" :disabled="!canPreview" @click="saveValues">保存</el-button>
       </div>
       <el-alert v-if="panelError" :title="panelError" type="error" :closable="false" show-icon class="cmp-inline-alert" />
+      <!-- 复核 .cir4 P1：保存已发出但结果未知——后端可能已提交，先核对历史，禁止盲目重发 -->
+      <el-alert
+        v-if="savePending"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="cmp-inline-alert"
+      >
+        <template slot="title">
+          <span>
+            保存结果未知：请求已发出但未收到响应，服务端可能已保存为新的历史版本。
+            请先核对下方「历史版本」，确认本次是否已落库后再决定是否重新保存。
+          </span>
+          <span v-if="savePendingDetail" class="cmp-muted">（{{ savePendingDetail }}）</span>
+          <span v-if="savePendingPropertyId && savePendingPropertyId !== selectedPropertyId" class="cmp-muted">
+            （未决提交属于条目 {{ savePendingPropertyId }}）
+          </span>
+          <div class="cmp-pending-actions">
+            <el-button size="mini" @click="refreshHistoryForPending">刷新历史核对</el-button>
+            <el-button size="mini" type="warning" @click="allowResubmit">已核对，允许再次保存</el-button>
+          </div>
+        </template>
+      </el-alert>
       <el-alert v-if="saveNotice" :title="saveNotice" type="success" :closable="false" show-icon class="cmp-inline-alert" />
 
       <div v-if="previewView" class="cmp-value-view">
@@ -231,6 +255,10 @@ export default {
       overviewLoading: false,
       overviewError: '',
       selectedPropertyId: '',
+      // 复核 .cir2-CI10：勾选章节必须是**响应式**状态。此前 checkedSectionIds 是
+      // 计算属性却读非响应式的 $refs.checkTree，Vue 不会因树勾选变化重算，
+      // canPreview 恒为 false → 预览/保存按钮永远禁用。
+      selectedSectionIds: [],
       expandedEn: {},
       includeDescendants: false,
       previewView: null,
@@ -239,6 +267,20 @@ export default {
       previewIdentity: null,
       saveNotice: '',
       saveInFlight: false,
+      // 复核 .cir4 P1：保存已发出但结果未知（响应丢失/网关不可确认）→ 待核对态，
+      // 未解除前禁止再次提交，避免"已落库 + 用户重试"追加版本。
+      savePending: false,
+      savePendingDetail: '',
+      // 未决提交归属的条目（切走后仍保留，供用户定位核对）
+      savePendingPropertyId: '',
+      // 保存提交操作序号：结算绑定操作本身，不绑定显示代次（.cir5 P1）
+      submitSeq: 0,
+      lastSubmitSeq: 0,
+      lastSubmitResult: null,
+      // 复核 .cir7 P1：**未结算的保存操作**（独立于条目显示状态）。
+      // 存在即表示"有一笔保存已发出但尚未结算"，与之相关的保存入口/按钮一律禁用。
+      submitUnsettled: false,
+      submitUnsettledSeq: 0,
       panelError: '',
       versionConflict: false,
       conflictMessage: '',
@@ -270,19 +312,15 @@ export default {
       return groupItems(this.overview)
     },
     selectedItem () {
-      if (!this.selectedPropertyId || !this.overview) return null
-      const groups = this.overview.groups || []
-      for (let i = 0; i < groups.length; i++) {
-        const items = groups[i].items || []
-        for (let j = 0; j < items.length; j++) {
-          if (items[j].propertyId === this.selectedPropertyId) return items[j]
-        }
-      }
-      return null
+      // 复核 .cir2-CI10：必须与列表渲染走**同一份派生数据**（groupsView 已由
+      // groupItems 附加 stateMeta）。此前直接读 overview.groups 的原始条目，
+      // 缺 stateMeta → 模板 selectedItem.stateMeta.type 抛 TypeError，
+      // 编辑器/历史卡片整个不渲染，用户无法填充任何条目。
+      return this.findGroupedItem(this.groupsView, this.selectedPropertyId)
     },
     checkedSectionIds () {
-      if (!this.$refs.checkTree) return []
-      return this.$refs.checkTree.getCheckedKeys()
+      // 读响应式状态，不读 $refs（$refs 变化不触发计算属性重算）
+      return this.selectedSectionIds
     },
     canPreview () {
       return !!this.selectedItem &&
@@ -291,7 +329,11 @@ export default {
         !this.versionConflict &&
         !!this.structureIdentity &&
         !this.previewInFlight &&
-        !this.saveInFlight
+        !this.saveInFlight &&
+        // 复核 .cir7 P1：未结算的保存操作在选择上禁止再次提交（按钮与入口双重拦截）
+        !this.submitUnsettled &&
+        // 复核 .cir4 P1：待核对态下不允许再提交（须先核对历史并显式解除）
+        !this.savePending
     },
     // 本地预判（最终以服务端 409 为准）：浏览身份 vs 概览携带的当前身份
     staleWarning () {
@@ -317,6 +359,28 @@ export default {
   },
   methods: {
     hasHistoryOnly,
+    /** 章节树勾选变化 → 同步到响应式状态（check-strictly 下父子不级联）。 */
+    onTreeCheck () {
+      if (!this.$refs.checkTree) return
+      this.selectedSectionIds = this.$refs.checkTree.getCheckedKeys()
+    },
+    /** 条目状态元数据；缺失时回退为中性标签，绝不让模板抛错导致整卡不渲染。 */
+    stateMetaOf (item) {
+      const meta = item && item.stateMeta
+      if (meta && meta.type && meta.label) return meta
+      return { type: 'info', label: (item && item.state) || '未知' }
+    },
+    /** 在已派生（含 stateMeta）的分组中定位条目；找不到返回 null。 */
+    findGroupedItem (groups, propertyId) {
+      if (!propertyId) return null
+      for (let i = 0; i < (groups || []).length; i++) {
+        const items = groups[i].items || []
+        for (let j = 0; j < items.length; j++) {
+          if (items[j].propertyId === propertyId) return items[j]
+        }
+      }
+      return null
+    },
     formatTime (value) {
       if (!value) return '-'
       const d = new Date(value)
@@ -327,6 +391,13 @@ export default {
       this.sessionFlight.cancelAll()
       this.itemFlight.cancelAll()
       this.historyEpoch += 1
+      // 整页重载/换文档：待核对态随文档上下文一起重置
+      this.savePending = false
+      this.savePendingDetail = ''
+      this.savePendingPropertyId = ''
+      // 复核 .cir7 P1：重载会丢弃全部在途请求，此时才允许清"未结算"守卫
+      this.submitUnsettled = false
+      this.submitUnsettledSeq = 0
       this.revokePanelObjectUrls()
       this.catalog = null
       this.overview = null
@@ -392,7 +463,12 @@ export default {
     resetTransientState () {
       // 只复位**加载/错误**状态；版本冲突锁（versionConflict）另由重载流程解除
       this.previewInFlight = false
+      // 复核 .cir7 P1：saveInFlight 是**显示层**标志，切条目可以复位；
+      // 但"有未结算的保存操作"另由 submitUnsettled 记录，**不得**随切条目清除。
+      // 未结算前（首笔仍在途）保存入口与按钮都必须拦截，否则切走再切回可发同内容第二笔。
       this.saveInFlight = false
+      // 复核 .cir4 P1：待核对态**不随切条目自动清除**——它描述的是"这次提交是否已落库"，
+      // 在用户核对或显式解除前一直有效，避免绕开保护再点保存。仅在 bootstrap 重置。
       this.historyLoading = false
       this.historyViewLoading = false
       this.previewView = null
@@ -412,6 +488,7 @@ export default {
       this.resetTransientState()
       this.revokePanelObjectUrls()
       this.selectedPropertyId = item.propertyId
+      this.selectedSectionIds = []
       this.includeDescendants = false
       this.previewView = null
       this.saveNotice = ''
@@ -420,6 +497,7 @@ export default {
       this.historyError = ''
       this.$nextTick(() => {
         if (this.$refs.checkTree) this.$refs.checkTree.setCheckedKeys([])
+        this.selectedSectionIds = []
       })
       this.loadHistory()
     },
@@ -436,6 +514,9 @@ export default {
         // 契约 §4/§7：不静默换新内容，要求用户确认重新加载
         this.versionConflict = true
         this.conflictMessage = (res && res.message) ? res.message : '结果版本已变化，请重新加载'
+      } else if (this.isUnknownSubmitResult(res)) {
+        // 复核 .cir4 P1：拿不到响应 ≠ 没保存。进入待核对态，禁止盲目重发。
+        this.enterSaveUnknown('[' + res.kind + '] ' + res.message)
       } else {
         this.panelError = '[' + res.kind + '] ' + res.message
       }
@@ -460,7 +541,7 @@ export default {
           this.previewIdentity = this.previewView.resultIdentity
           this.loadPreviewImages(items)
         } else {
-          this.handleWriteError(res)
+          this.handlePreviewError(res)
         }
       } catch (e) {
         if (this.itemFlight.isCurrent(token)) this.panelError = '预览异常：' + e.message
@@ -469,32 +550,141 @@ export default {
         if (this.itemFlight.isCurrent(token)) this.previewInFlight = false
       }
     },
+    /**
+     * 复核 .cir5 P2-1：预览是**只读装配**，不产生任何保存/数据库提交。
+     * 因此网络失败绝不能复用 handleWriteError 的"提交结果未知"分支——那会
+     * 谎称"可能已保存为新版本"并锁住按钮。这里只按"预览失败/无法读取结果"提示，
+     * 允许用户直接再次预览；版本冲突仍走共享锁定（与服务端结果状态一致）。
+     */
+    handlePreviewError (res) {
+      if (res && res.code === 'RESULT_VERSION_CONFLICT') {
+        this.handleWriteError(res)
+        return
+      }
+      this.panelError = '预览失败，无法读取结果：[' + (res.kind || 'UNKNOWN') + '] ' + (res.message || '')
+    },
     async saveValues () {
-      if (!this.canPreview) return
+      // 复核 .cir7 P1：入口必须先看"是否有未结算的保存操作"——该状态不随切条目清除，
+      // 因此首笔仍在途时（哪怕已经切走再切回）都不能再发第二笔同内容请求。
+      if (this.submitUnsettled || this.savePending || !this.canPreview) return
       const token = this.itemFlight.begin()
       this.saveInFlight = true
       this.panelError = ''
       this.saveNotice = ''
+      // 复核 .cir5 P1：写请求一旦发出，**是否已提交不随显示条目变化而遗忘**。
+      // 提交时记录本次操作上下文；响应无论多晚到达都要结算这次操作，
+      // 不能因为 itemFlight 换代（切条目 cancelAll）就丢弃——读请求可以丢弃过期响应，
+      // 已经发送的写请求不行，否则切回后能绕过"结果未知"保护重复提交。
+      const op = {
+        seq: ++this.submitSeq,
+        propertyId: this.selectedItem ? this.selectedItem.propertyId : this.selectedPropertyId,
+        documentId: this.documentId,
+        settled: false
+      }
+      this.lastSubmitSeq = op.seq
+      this.submitUnsettled = true
+      this.submitUnsettledSeq = op.seq
       try {
         const res = await cmpApi.savePropertyValues(this.documentId, this.buildFormalPayload())
-        if (!this.itemFlight.isCurrent(token)) return
-        if (res.ok) {
+        // 先结算操作本身（与显示代次无关）
+        this.settleSubmit(op, res)
+      } catch (e) {
+        this.settleSubmit(op, { ok: false, kind: 'EXCEPTION', message: '保存异常：' + e.message, httpStatus: 0 })
+      } finally {
+        this.itemFlight.end(token)
+        if (this.itemFlight.isCurrent(token)) this.saveInFlight = false
+      }
+    },
+    /**
+     * 结算一次保存提交。复核 .cir5 P1：
+     *  - **成功**：即便用户已切走（响应过期），也只记录"该次提交已成功"，不回写新条目正文；
+     *  - **结果未知**：同样必须建立待核对保护（与当前显示哪个条目无关）；
+     *  - 只有当前仍停留在提交时的条目，才更新正文/提示/刷新历史。
+     */
+    settleSubmit (op, res) {
+      if (!op || op.settled) return
+      op.settled = true
+      // 复核 .cir7 P1：操作实际结算（拿到响应或异常）后才解除"未结算"守卫；
+      // 若结算为"结果未知"，随后由 enterSaveUnknown 转入 savePending 继续保护。
+      if (this.submitUnsettledSeq === op.seq) {
+        this.submitUnsettled = false
+      }
+      const stillOnItem = this.selectedPropertyId === op.propertyId
+      if (res && res.ok) {
+        this.lastSubmitResult = {
+          seq: op.seq,
+          propertyId: op.propertyId,
+          ok: true,
+          versionNo: res.data && res.data.versionNo,
+          valueSha256: res.data && res.data.valueSha256
+        }
+        if (stillOnItem) {
           const versionNo = res.data && res.data.versionNo
           const sha = res.data && res.data.valueSha256
           this.saveNotice = '已保存 versionNo=' + (versionNo != null ? versionNo : '-') +
             (sha ? '，valueSha256=' + sha : '')
           // 契约 §7：保存后刷新概览与该条目历史
-          await this.loadOverview()
-          await this.loadHistory()
+          this.loadOverview()
+          this.loadHistory()
         } else {
-          this.handleWriteError(res)
+          // 已切走：不回写新条目正文，只刷新概览并明确告知上一条目的保存已成功
+          this.loadOverview()
+          this.saveNotice = '上一个条目已保存成功（versionNo=' +
+            (res.data && res.data.versionNo != null ? res.data.versionNo : '-') + '）'
         }
-      } catch (e) {
-        if (this.itemFlight.isCurrent(token)) this.panelError = '保存异常：' + e.message
-      } finally {
-        this.itemFlight.end(token)
-        if (this.itemFlight.isCurrent(token)) this.saveInFlight = false
+        return
       }
+      // ---- 失败分支：先判断是不是"提交结果未知"
+      const versionConflict = res && res.code === 'RESULT_VERSION_CONFLICT'
+      if (!versionConflict && this.isUnknownSubmitResult(res)) {
+        this.enterSaveUnknown('[' + (res.kind || 'UNKNOWN') + '] ' + (res.message || ''), op)
+        return
+      }
+      // 明确失败（含版本冲突）：只在仍停留该条目时提示
+      if (stillOnItem) {
+        this.handleWriteError(res)
+      } else if (versionConflict) {
+        // 版本冲突与条目无关，仍需锁定并要求重载
+        this.handleWriteError(res)
+      }
+    },
+    /**
+     * 复核 .cir4 P1：保存请求**已发出但拿不到响应**（超时/断网/网关返回无法确认提交结果的错误）
+     * 时，后端可能已经提交。此时按普通失败恢复按钮，用户会照着错误提示再点一次 → 追加新版本。
+     *
+     * 因此进入"保存结果未知"待核对态：禁止重复提交，明确提示去核对历史；只读刷新历史可辅助
+     * 人工核对，但保存接口没有请求幂等标识，**不能把最新行自动认定为本次保存**。
+     * 用户确认本次未落库后，需显式"允许再次保存"解除。
+     */
+    enterSaveUnknown (detail, op) {
+      this.savePending = true
+      this.savePendingDetail = detail || ''
+      // 记录未决提交归属的条目，便于用户定位到需要核对的那一条
+      this.savePendingPropertyId = (op && op.propertyId) || this.selectedPropertyId || ''
+      this.panelError = ''
+      this.saveNotice = ''
+    },
+    /** 用户已核对历史、确认本次保存未落库 → 允许重新提交。 */
+    allowResubmit () {
+      this.savePending = false
+      this.savePendingDetail = ''
+      this.panelError = ''
+    },
+    /** 待核对态下只读刷新历史（人工核对用，不改变 savePending）。 */
+    refreshHistoryForPending () {
+      this.loadHistory()
+      this.loadOverview()
+    },
+    /**
+     * 判定失败是否属于"提交结果未知"。
+     * NETWORK（无响应）与 502/503/504（网关/上游，无法确认是否已提交）→ 未知；
+     * 400/404/409/422 等带业务语义的拒绝 → 明确未保存，按普通错误处理。
+     */
+    isUnknownSubmitResult (res) {
+      if (!res || res.ok) return false
+      const kind = res.kind
+      return kind === 'NETWORK' || kind === 'UNKNOWN_SYNC' ||
+        (typeof res.httpStatus === 'number' && (res.httpStatus === 502 || res.httpStatus === 503 || res.httpStatus === 504))
     },
     confirmReload () {
       // 用户确认重新加载：交回父页重载结构（structureIdentity 变更会触发 watcher 解锁）
@@ -685,6 +875,7 @@ export default {
 .cmp-field-label { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
 .cmp-field-checkbox { margin-top: 4px; }
 .cmp-actions { margin-bottom: 12px; }
+.cmp-pending-actions { margin-top: 6px; }
 .cmp-value-view { border-top: 1px dashed #ebeef5; margin-top: 12px; padding-top: 8px; }
 .cmp-block-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
 .cmp-source-chip { font-size: 12px; color: #606266; background: #f4f4f5; border-radius: 3px; padding: 1px 6px; }
