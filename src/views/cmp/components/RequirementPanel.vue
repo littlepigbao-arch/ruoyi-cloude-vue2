@@ -33,10 +33,12 @@
             <span class="cmp-muted">（填充进度，不是合格率）</span>
             <span v-if="progressInfo.stale > 0" class="cmp-muted">｜来源版本待核对 {{ progressInfo.stale }}</span>
           </div>
+          <!-- 查询等待/失败必须如实说明；失败时保留**上次成功读取**的内容并标注，
+               绝不清空成"0 已保存"或空目录（§4 / SQ14） -->
           <el-alert
-            v-if="overviewError"
-            :title="overviewError"
-            type="error"
+            v-if="overviewNotice"
+            :title="overviewNotice"
+            :type="overviewNoticeType"
             :closable="false"
             show-icon
             class="cmp-inline-alert"
@@ -103,24 +105,40 @@
           <el-button size="mini" type="primary" style="margin-left: 8px" @click="confirmReload">重新加载</el-button>
         </template>
       </el-alert>
+      <!-- TASK-CMP-UX-IMPORT-02 §5.1：章节选择改为宽版双栏穿梭弹窗 -->
       <div class="cmp-field">
-        <div class="cmp-field-label">选择章节（可多选；父子章节独立勾选，不级联）</div>
-        <el-tree
-          ref="checkTree"
-          :data="sectionTree"
-          node-key="id"
-          show-checkbox
-          check-strictly
-          default-expand-all
-          :props="{ label: 'label', children: 'children' }"
-          @check="onTreeCheck"
-        />
-        <el-checkbox v-model="includeDescendants" class="cmp-field-checkbox">含子章节</el-checkbox>
+        <div class="cmp-field-label">文档内容</div>
+        <div class="cmp-draft-summary">
+          <span v-if="draftSections.length === 0" class="cmp-muted">尚未选择章节</span>
+          <span v-else>
+            已选 {{ draftSections.length }} 章节 / {{ draftBlockCount }} 块
+            <span class="cmp-muted">（{{ draftSectionLabels }}）</span>
+          </span>
+        </div>
+        <el-button size="small" type="primary" :disabled="!canOpenTransfer" @click="openTransferDialog">
+          选择文档内容
+        </el-button>
       </div>
       <div class="cmp-actions">
         <el-button size="small" type="primary" :disabled="!canPreview" @click="previewValues">预览填充值</el-button>
         <el-button size="small" type="success" :disabled="!canPreview" @click="saveValues">保存</el-button>
       </div>
+      <content-transfer-dialog
+        :visible.sync="transferVisible"
+        :document-id="documentId"
+        :property-id="selectedItem ? selectedItem.propertyId : ''"
+        :property-label="selectedItem ? selectedItem.labelZh : ''"
+        :section-tree="sectionTreeWithBlocks"
+        :content-usage="contentUsage"
+        :result-identity="structureIdentity"
+        :preview-handler="previewViaDialog"
+        :get-preview-asset="getDialogPreviewAsset"
+        :save-handler="saveViaDialog"
+        :unsettled="submitUnsettled || savePending"
+        @saved="onDialogSaved"
+        @conflict="onDialogConflict"
+        @save-error="onDialogSaveError"
+      />
       <el-alert v-if="panelError" :title="panelError" type="error" :closable="false" show-icon class="cmp-inline-alert" />
       <!-- 复核 .cir4 P1：保存已发出但结果未知——后端可能已提交，先核对历史，禁止盲目重发 -->
       <el-alert
@@ -162,14 +180,23 @@
       </div>
       <div v-loading="historyLoading">
         <el-alert
-          v-if="historyError"
+          v-if="historyError && !history.length"
           :title="historyError"
-          type="error"
+          type="warning"
           :closable="false"
           show-icon
           class="cmp-inline-alert"
         />
-        <div v-else-if="!history.length" class="cmp-muted">该条目暂无历史版本</div>
+        <!-- 失败时仍列出**上次成功读取**的历史（带时间标注），不伪装成"暂无"，也不清空已保存记录 -->
+        <el-alert
+          v-if="historyError && history.length"
+          :title="historyError + '（下表为上次成功读取的历史版本' + (historyLoadedAt ? '，读取于 ' + formatTime(historyLoadedAt) : '') + '）'"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="cmp-inline-alert"
+        />
+        <div v-if="!historyError && !history.length" class="cmp-muted">该条目暂无历史版本</div>
         <div v-for="h in history" :key="h.valueId" class="cmp-saved-item">
           <div class="cmp-block-meta">
             <span class="cmp-job-meta">versionNo: {{ h.versionNo }}</span>
@@ -216,6 +243,7 @@
 
 <script>
 import cmpApi from '@/api/cmp/request'
+import { readFailureLabel } from '@/api/cmp/errors'
 import {
   progress,
   willConflictOnSave,
@@ -226,6 +254,13 @@ import {
 import { buildRequirementPayload } from '@/api/cmp/payload'
 import { createFlightGuard } from './flightGuard'
 import ValueItemsView from './ValueItemsView'
+import ContentTransferDialog from './ContentTransferDialog'
+import { projectSectionTree } from '@/api/cmp/sectionProjection'
+import {
+  buildUsageIndex,
+  isUsageUsable,
+  mergeSectionBlocks
+} from '@/api/cmp/contentUsage'
 
 // 正式 54 条目面板（TASK-CMP-ITEMS-01，契约 CONTRACT.md §6/§7）。
 // 目录单一来源：GET /v1/requirement-catalog；状态概览：GET /v1/documents/{id}/requirement-values。
@@ -235,12 +270,17 @@ export default {
   // reload-structure：保存遇版本冲突后要求父页重载
   // locate-source：保存值/预览的来源回查，由父页打开不可变原 PDF 对应页码
   emits: ['reload-structure', 'locate-source'],
-  components: { ValueItemsView },
+  components: { ValueItemsView, ContentTransferDialog },
   props: {
     documentId: { type: String, required: true },
     sectionTree: { type: Array, default: function () { return [] } },
     // 浏览结构时捕获的结果身份（detail.vue 用 identityFromStructure 从 structure 响应提取）
-    structureIdentity: { type: Object, default: null }
+    structureIdentity: { type: Object, default: null },
+    // 父页对当前身份的完整核验结论（AVAILABLE / REJECTED / UNKNOWN / null）：
+    // 概览与预览都依赖服务端完整核验，结论已知不可用时无需再发长请求，直接如实说明。
+    verificationState: { type: String, default: null },
+    // 父页正在做完整核验（超时上限 120s）：面板显示"等待核验"，不用 10s 提前判失败
+    resultLoading: { type: Boolean, default: false }
   },
   data () {
     return {
@@ -254,11 +294,19 @@ export default {
       overview: null,
       overviewLoading: false,
       overviewError: '',
+      // 上次成功读取概览的时间与任务身份（失败时显示"上次成功读取"而非当前已核对）
+      overviewLoadedAt: null,
+      overviewLoadedKey: null,
+      historyLoadedAt: null,
       selectedPropertyId: '',
       // 复核 .cir2-CI10：勾选章节必须是**响应式**状态。此前 checkedSectionIds 是
       // 计算属性却读非响应式的 $refs.checkTree，Vue 不会因树勾选变化重算，
       // canPreview 恒为 false → 预览/保存按钮永远禁用。
       selectedSectionIds: [],
+      // TASK-CMP-UX-IMPORT-02 §5.1：穿梭弹窗与草稿（草稿只在此暂存，不算持久占用）
+      transferVisible: false,
+      draftSections: [],
+      contentUsage: null,
       expandedEn: {},
       includeDescendants: false,
       previewView: null,
@@ -322,6 +370,33 @@ export default {
       // 读响应式状态，不读 $refs（$refs 变化不触发计算属性重算）
       return this.selectedSectionIds
     },
+    /** 草稿合并后的块数（按 blockId 去重，文档顺序）。 */
+    draftBlockCount () {
+      return mergeSectionBlocks(this.draftSections).blockIds.length
+    },
+    draftSectionLabels () {
+      return this.draftSections.map(function (d) { return d.label }).join('、')
+    },
+    /** 占用索引（仅辅助灰显；最终以服务端锁内校验为准）。 */
+    usageIndex () {
+      return buildUsageIndex(this.contentUsage)
+    },
+    usageUsable () {
+      return isUsageUsable(this.contentUsage)
+    },
+    /**
+     * 给弹窗的章节树补 directBlockIds（结构树本身只有 label/children）。
+     * 从 sectionTree 递归携带，缺失时回退空数组。
+     */
+    sectionTreeWithBlocks () {
+      // 复核 .cux3 P1-1：生产节点把章节元信息放在 raw，顶层无 directBlockIds。
+      // 必须经**唯一适配入口**归一，不能只读顶层字段（否则真实章节全被当空）。
+      return projectSectionTree(this.sectionTree)
+    },
+    canOpenTransfer () {
+      return !!this.selectedItem && !!this.structureIdentity &&
+        !this.catalogInvalidReason && !this.versionConflict
+    },
     canPreview () {
       return !!this.selectedItem &&
         this.checkedSectionIds.length > 0 &&
@@ -338,12 +413,45 @@ export default {
     // 本地预判（最终以服务端 409 为准）：浏览身份 vs 概览携带的当前身份
     staleWarning () {
       return willConflictOnSave(this.structureIdentity, this.overview && this.overview.resultIdentity)
+    },
+    // 注意：本批新增计算属性必须并回**同一个** computed 块——对象字面量重复键会静默
+    // 覆盖前面的定义（曾导致 selectedItem/groupsView 等既有计算属性整体丢失）。
+    /** 概览区提示：等待/失败/保留上次内容三类，互不覆盖。 */
+    overviewNotice () {
+      if (this.resultLoading) return '正在对整份结果做完整核验（最长约 120 秒），条目与进度随后刷新'
+      if (this.verificationState === 'REJECTED') {
+        return '结果确证不可用：不做条目读取；请按完整性提示核对后重新解析或重新核对'
+      }
+      if (this.verificationState === 'UNKNOWN') {
+        return '结果核验未完成（网络/超时/查询失败），条目暂不读取；可点击“重新核对”'
+      }
+      if (!this.overviewError) return ''
+      const when = this.overviewLoadedAt ? new Date(this.overviewLoadedAt).toLocaleString() : ''
+      return this.overview
+        ? (this.overviewError + '（下表为上次成功读取的内容' + (when ? '，读取于 ' + when : '') + '）')
+        : this.overviewError
+    },
+    overviewNoticeType () {
+      if (this.resultLoading) return 'info'
+      if (this.verificationState === 'REJECTED') return 'error'
+      if (!this.overviewError && !this.verificationState) return 'info'
+      return 'warning'
     }
   },
   watch: {
     documentId: {
       immediate: true,
       handler () { this.bootstrap() }
+    },
+    verificationState (now, before) {
+      // 父页核验结论变化（含确定可用）：按新身份重新读取概览/历史，旧结论不沿用
+      if (now === before) return
+      if (now === 'REJECTED' || now === 'UNKNOWN') {
+        this.overviewError = ''
+        return
+      }
+      this.loadOverview()
+      this.loadHistory()
     },
     structureIdentity () {
       // 结构（重）加载后：清除版本冲突锁，刷新概览
@@ -359,10 +467,11 @@ export default {
   },
   methods: {
     hasHistoryOnly,
-    /** 章节树勾选变化 → 同步到响应式状态（check-strictly 下父子不级联）。 */
-    onTreeCheck () {
-      if (!this.$refs.checkTree) return
-      this.selectedSectionIds = this.$refs.checkTree.getCheckedKeys()
+    /** 当前身份作用域键：概览"上次成功读取"只在同一作用域内有效。 */
+    identityScopeKey () {
+      const id = this.structureIdentity || {}
+      return [this.documentId, id.jobId || '-', id.attemptNo === undefined ? '-' : id.attemptNo,
+        id.manifestSha256 || '-'].join('|')
     },
     /** 条目状态元数据；缺失时回退为中性标签，绝不让模板抛错导致整卡不渲染。 */
     stateMetaOf (item) {
@@ -428,8 +537,11 @@ export default {
         if (this.sessionFlight.isCurrent(token)) this.catalogLoading = false
       }
     },
+    /** 概览与历史在查询失败后保留上次成功内容，并显式标注"上次成功读取于 …"。 */
     async loadOverview () {
       if (!this.documentId) return
+      // 当前身份已被父页确证拒绝/未知：不发长请求，直接如实说明原因
+      if (this.verificationState === 'REJECTED' || this.verificationState === 'UNKNOWN') return
       const token = this.sessionFlight.begin()
       this.overviewLoading = true
       try {
@@ -438,8 +550,11 @@ export default {
         if (res.ok) {
           this.overview = res.data || null
           this.overviewError = ''
+          this.overviewLoadedAt = Date.now()
+          this.overviewLoadedKey = this.identityScopeKey()
         } else {
-          this.overviewError = '[' + res.kind + '] ' + res.message
+          const label = readFailureLabel(res)
+          this.overviewError = '[' + label + '] ' + res.message
         }
       } catch (e) {
         if (this.sessionFlight.isCurrent(token)) this.overviewError = '概览加载异常：' + e.message
@@ -495,11 +610,84 @@ export default {
       this.panelError = ''
       this.historyView = null
       this.historyError = ''
-      this.$nextTick(() => {
-        if (this.$refs.checkTree) this.$refs.checkTree.setCheckedKeys([])
-        this.selectedSectionIds = []
-      })
+      // §5.1：切换条目释放草稿（草稿不算持久占用），并关闭弹窗
+      this.draftSections = []
+      this.transferVisible = false
       this.loadHistory()
+    },
+    /**
+     * 打开穿梭弹窗（TASK-CMP-UX-IMPORT-02 §5.1）：先刷新占用状态。
+     * 草稿每次打开重置；关闭只释放草稿，不创建占用、不生成版本。
+     */
+    async openTransferDialog () {
+      if (!this.canOpenTransfer) return
+      this.panelError = ''
+      this.draftSections = []
+      this.transferVisible = true
+      await this.loadContentUsage()
+    },
+    /** 拉取占用（只读接口）；失败时置为不可用，弹窗据此禁用"加入"。 */
+    async loadContentUsage () {
+      try {
+        const res = await cmpApi.getContentUsage(this.documentId)
+        this.contentUsage = res && res.ok ? res.data : { verifiable: false, blocks: [] }
+      } catch (e) {
+        this.contentUsage = { verifiable: false, blocks: [] }
+      }
+    },
+    /** 弹窗内预览：沿用与服务端一致的装配与身份校验。 */
+    previewViaDialog (payload) {
+      return cmpApi.previewPropertyValues(this.documentId, payload)
+    },
+    /** 按结果身份读取预览图（.cux3 P2-1）：绝不退回最新资产。 */
+    getDialogPreviewAsset (assetId, identity) {
+      return cmpApi.getResultAsset(this.documentId, assetId, identity)
+    },
+    /**
+     * 弹窗内保存：把请求交给既有的未结算/未知保护路径，
+     * **不**在弹窗里另建一套判定（避免预览失败误标保存未知）。
+     */
+    async saveViaDialog (payload) {
+      if (this.submitUnsettled || this.savePending) {
+        return { ok: false, kind: 'LOCAL_GUARD', message: '上一笔保存尚未结算，请先确认结果' }
+      }
+      this.saveInFlight = true
+      const op = {
+        seq: ++this.submitSeq,
+        propertyId: payload.propertyId,
+        documentId: this.documentId,
+        settled: false
+      }
+      this.lastSubmitSeq = op.seq
+      this.submitUnsettled = true
+      this.submitUnsettledSeq = op.seq
+      let res
+      try {
+        res = await cmpApi.savePropertyValues(this.documentId, payload)
+      } catch (e) {
+        res = { ok: false, kind: 'EXCEPTION', message: '保存异常：' + e.message, httpStatus: 0 }
+      }
+      this.settleSubmit(op, res)
+      this.saveInFlight = false
+      return res
+    },
+    /** 保存成功：清草稿、刷新占用/概览/历史。 */
+    onDialogSaved () {
+      this.draftSections = []
+      this.selectedSectionIds = []
+      this.loadOverview()
+      this.loadHistory()
+      this.loadContentUsage()
+    },
+    /** 服务端占用冲突：刷新占用状态，保留草稿供用户调整。 */
+    onDialogConflict () {
+      this.panelError = '所选内容已被其他条目使用，已刷新可选状态，请调整后重试'
+      this.loadContentUsage()
+      this.loadOverview()
+    },
+    /** 其他保存错误（版本冲突/未知提交）交由既有语义处理。 */
+    onDialogSaveError (res) {
+      this.handleWriteError(res)
     },
     buildFormalPayload () {
       return buildRequirementPayload({
@@ -706,8 +894,10 @@ export default {
           this.history = list.map(function (h) {
             return Object.assign({}, h, { valueId: h.valueId || h.id })
           })
+          this.historyLoadedAt = Date.now()
         } else {
-          this.historyError = '[' + res.kind + '] ' + res.message
+          // 失败保留上次成功的列表（模板标注"上次成功读取"），不清空为"暂无历史"
+          this.historyError = '[' + readFailureLabel(res) + '] ' + res.message
         }
       } catch (e) {
         if (this.itemFlight.isCurrent(token)) this.historyError = '历史加载异常：' + e.message

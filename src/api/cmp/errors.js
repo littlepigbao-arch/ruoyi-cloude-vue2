@@ -78,8 +78,36 @@ function classifyHttp (input) {
     return { ok: false, code: businessCode || 'UPSTREAM_UNAVAILABLE', message: message, httpStatus: httpStatus, kind: KINDS.UNKNOWN_SYNC }
   }
 
-  // 其余 5xx / 未识别状态
+  // 其余 5xx / 未识别状态（含 500：区分"网关/上游 5xx"与"请求已被服务端接收并报错"）
   return { ok: false, code: businessCode || ('HTTP_' + httpStatus), message: message, httpStatus: httpStatus, kind: KINDS.SERVER }
+}
+
+/**
+ * 写请求（保存/提交）是否属于"结果未知"（可重试须先核对）。
+ *
+ * TASK-CMP-STATUS-QUERY-03 §5.3：除既有 NETWORK / 502 / 503 / 504 外，
+ * 500 与 HTTP 408 也归入未知——请求可能已被服务端接收，不能当作"明确未保存"。
+ * 注意：本函数**只用于写请求**；只读查询（预览/概览/状态）不能用它把失败说成"可能已保存"。
+ */
+function isUnknownWriteOutcome (res) {
+  if (!res || res.ok) return false
+  if (res.kind === KINDS.NETWORK || res.kind === KINDS.UNKNOWN_SYNC) return true
+  const st = res.httpStatus
+  return st === 408 || st === 500 || st === 502 || st === 503 || st === 504
+}
+
+/**
+ * 只读查询失败的诊断标签（§5.3）：区分"超时 / 连接不可达 / 上游 HTTP 5xx / 无响应"。
+ * 只读失败永不进入"结果未知（可能已提交）"分支。
+ */
+function readFailureLabel (res) {
+  if (!res || res.ok) return ''
+  if (res.diagnosis === 'REQUEST_TIMEOUT') return '请求超时'
+  if (res.diagnosis === 'NETWORK_UNREACHABLE') return '无法连接服务'
+  if (res.diagnosis && res.diagnosis.indexOf('UPSTREAM_HTTP_') === 0) return '服务端错误 ' + res.diagnosis.slice(-3)
+  if (res.kind === KINDS.NETWORK) return '网络异常'
+  if (res.kind === KINDS.UNKNOWN_SYNC) return '上游暂不可用'
+  return res.kind || '失败'
 }
 
 // 把 axios 错误（或任意 {response,request,message} 形状）规范化为页面可渲染结果。
@@ -113,5 +141,7 @@ module.exports = {
   KINDS: KINDS,
   ok: ok,
   classifyHttp: classifyHttp,
-  classifyAxiosError: classifyAxiosError
+  classifyAxiosError: classifyAxiosError,
+  isUnknownWriteOutcome: isUnknownWriteOutcome,
+  readFailureLabel: readFailureLabel
 }

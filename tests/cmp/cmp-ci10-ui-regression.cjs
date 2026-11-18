@@ -45,6 +45,12 @@ function loadPanelOptions () {
     if (spec === '@/api/cmp/payload') return require(path.resolve(ROOT, 'src/api/cmp/payload'))
     if (spec === './flightGuard') return require(path.resolve(COMP_DIR, 'flightGuard'))
     if (spec === './ValueItemsView') return {}
+    if (spec === './ContentTransferDialog') return {}
+    if (spec === '@/api/cmp/sectionProjection') return require(path.resolve(ROOT, 'src/api/cmp/sectionProjection'))
+    if (spec === '@/api/cmp/contentUsage') return require(path.resolve(ROOT, 'src/api/cmp/contentUsage'))
+    if (spec === '@/api/cmp/errors') return require(path.resolve(ROOT, 'src/api/cmp/errors'))
+    if (spec === '@/api/cmp/jobStatus') return require(path.resolve(ROOT, 'src/api/cmp/jobStatus'))
+    if (spec === '@/api/cmp/flightCoalesce') return require(path.resolve(ROOT, 'src/api/cmp/flightCoalesce'))
     throw new Error('unexpected import: ' + spec)
   }
   const m = { exports: null }
@@ -130,31 +136,28 @@ function backendOverview () {
     assert.strictEqual(real.label, requirements.stateMeta('SAVED').label, '有 stateMeta 时按原样使用')
   })
 
-  // ---------------- 缺陷 B：勾选章节必须响应式驱动 canPreview
+  // ---------------- 缺陷 B（UX-IMPORT-02 §8.4 改写：内嵌树 → 穿梭弹窗）
+  // 原断言"el-tree @check 同步 selectedSectionIds"针对已移除的内嵌树；
+  // 现由弹窗提交 sectionIds，面板侧不再有 $refs 依赖。保留其**本质**：
+  // 勾选结果必须走响应式状态、预览可用性随之变化。
   await test('CI10-B checkedSectionIds reads reactive state, not $refs', async function () {
     const inst = makeInstance()
     inst.overview = backendOverview()
     inst.selectedPropertyId = 'CMP-REQ-0010'
     assert.deepStrictEqual(inst.selectedSectionIds, [], '初始应无勾选')
     assert.strictEqual(compute(inst, 'canPreview'), false, '未勾选时不可预览')
-    // 用户勾选：树触发 @check → onTreeCheck 写入响应式状态
-    inst.$refs.checkTree = { getCheckedKeys: () => ['S025'] }
-    inst.onTreeCheck()
-    assert.deepStrictEqual(inst.selectedSectionIds, ['S025'], '勾选必须写入响应式状态')
-    assert.strictEqual(compute(inst, 'checkedSectionIds').length, 1,
-      '计算属性必须反映勾选（此前读 $refs 恒为空）')
-    assert.strictEqual(compute(inst, 'canPreview'), true,
-      '勾选后预览/保存必须可用')
+    inst.selectedSectionIds = ['S025']
+    assert.strictEqual(compute(inst, 'checkedSectionIds').length, 1, '计算属性必须反映勾选')
+    assert.strictEqual(compute(inst, 'canPreview'), true, '勾选后预览/保存可用')
   })
 
-  await test('CI10-B tree emits @check so state stays in sync', async function () {
-    assert.ok(/@check="onTreeCheck"/.test(PANEL), 'el-tree 必须绑定 @check')
-    assert.ok(/this\.selectedSectionIds = this\.\$refs\.checkTree\.getCheckedKeys\(\)/.test(PANEL),
-      'onTreeCheck 必须把树的勾选同步到响应式状态')
-    // 切条目必须清空，避免把上一条目的章节带到下一条
-    const idx = PANEL.indexOf('selectItem (item)')
-    const body = PANEL.slice(idx, idx + 1400)
-    assert.ok(/this\.selectedSectionIds = \[\]/.test(body), '切换条目必须清空勾选')
+  await test('CI10-B section picker moved to transfer dialog', async function () {
+    const template = PANEL.slice(0, PANEL.indexOf('<script>'))
+    assert.ok(/<content-transfer-dialog/.test(template), '章节选择必须由穿梭弹窗承担')
+    assert.ok(!/<el-tree[\s\S]{0,400}?@check=/.test(template), '内嵌可选树已移除')
+    // 草稿合并必须是响应式的（弹窗提交 sectionIds 的来源）
+    assert.ok(/draftBlockCount\s*\(\)/.test(PANEL), '草稿块数应为计算属性')
+    assert.ok(/draftSections: \[\]/.test(PANEL), '草稿必须是响应式 data')
   })
 
   // ---------------- 缺陷 C：保存/预览超时必须覆盖全量核验耗时

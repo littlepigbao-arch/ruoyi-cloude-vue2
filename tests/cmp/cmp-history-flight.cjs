@@ -68,6 +68,12 @@ function loadPanelOptions () {
     if (spec === '@/api/cmp/payload') return require(path.resolve(ROOT, 'src/api/cmp/payload'))
     if (spec === './flightGuard') return require(path.resolve(COMP_DIR, 'flightGuard'))
     if (spec === './ValueItemsView') return {}
+    if (spec === './ContentTransferDialog') return {}
+    if (spec === '@/api/cmp/sectionProjection') return require(path.resolve(ROOT, 'src/api/cmp/sectionProjection'))
+    if (spec === '@/api/cmp/contentUsage') return require(path.resolve(ROOT, 'src/api/cmp/contentUsage'))
+    if (spec === '@/api/cmp/errors') return require(path.resolve(ROOT, 'src/api/cmp/errors'))
+    if (spec === '@/api/cmp/jobStatus') return require(path.resolve(ROOT, 'src/api/cmp/jobStatus'))
+    if (spec === '@/api/cmp/flightCoalesce') return require(path.resolve(ROOT, 'src/api/cmp/flightCoalesce'))
     throw new Error('测试未预期的依赖: ' + spec)
   }
   const m = { exports: null }

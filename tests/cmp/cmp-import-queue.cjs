@@ -1,0 +1,196 @@
+// 导入队列纯逻辑回归（TASK-CMP-UX-IMPORT-02 §6）。
+// 覆盖：两段进度分开、不伪造解析百分比、合并不产生第二行、恢复、有界轮询。
+'use strict'
+const path = require('path')
+const assert = require('assert')
+
+const q = require(path.resolve(__dirname, '../../src/api/cmp/importQueue'))
+const jobStatus = require(path.resolve(__dirname, '../../src/api/cmp/jobStatus'))
+
+let passed = 0
+let failures = 0
+function test (name, fn) {
+  try { fn(); passed++; console.log('PASS ' + name) }
+  catch (e) { failures++; console.error('FAIL ' + name + ': ' + e.message) }
+}
+
+test('valid file creates a local row immediately', function () {
+  const row = q.createLocalRow({ name: 'a.pdf', size: 1234 })
+  assert.ok(row.clientUploadId, '必须有稳定 clientUploadId')
+  assert.strictEqual(row.stage, q.STAGE.QUEUED)
+  assert.strictEqual(row.uploadPercent, 0)
+  assert.strictEqual(row.documentId, null)
+  assert.strictEqual(q.jobDisplayOf(row).text, '未提交解析', '解析列不复用上传阶段文案（上传列独立投影）')
+})
+
+test('clientUploadId is not derived from file name', function () {
+  const a = q.createLocalRow({ name: 'same.pdf', size: 1 })
+  const b = q.createLocalRow({ name: 'same.pdf', size: 1 })
+  assert.notStrictEqual(a.clientUploadId, b.clientUploadId, '同名文件不得共用键')
+})
+
+test('upload progress reflects real loaded/total', function () {
+  const row = q.createLocalRow({ name: 'a.pdf', size: 1000 })
+  q.applyUploadProgress(row, { loaded: 500, total: 1000 })
+  assert.strictEqual(row.uploadPercent, 50)
+  assert.strictEqual(q.jobDisplayOf(row).text, '未提交解析')
+  assert.strictEqual(jobStatus.uploadProjection(row).text, '上传 50%', '上传进度由上传列投影给出')
+})
+
+test('unknown total shows indeterminate, never invents a number', function () {
+  const row = q.createLocalRow({ name: 'a.pdf', size: 1000 })
+  q.applyUploadProgress(row, { loaded: 300 })
+  assert.strictEqual(row.uploadIndeterminate, true)
+  assert.strictEqual(jobStatus.uploadProjection(row).text, '上传中 …')
+})
+
+test('100% bytes sent is NOT upload complete (waits for server confirm)', function () {
+  const row = q.createLocalRow({ name: 'a.pdf', size: 1000 })
+  q.applyUploadProgress(row, { loaded: 1000, total: 1000 })
+  assert.strictEqual(row.stage, q.STAGE.UPLOAD_PROCESSING)
+  assert.strictEqual(jobStatus.uploadProjection(row).text, '存储处理中',
+    '100% 只代表字节发完，不得等同服务端已存储')
+})
+
+test('server confirm moves to upload complete', function () {
+  const row = q.createLocalRow({ name: 'a.pdf', size: 1000 })
+  q.applyUploadProgress(row, { loaded: 1000, total: 1000 })
+  q.applyUploaded(row, { documentId: 'DOC1', displayName: 'a.pdf', sizeBytes: 1000 })
+  assert.strictEqual(row.stage, q.STAGE.UPLOADED)
+  assert.strictEqual(row.documentId, 'DOC1')
+  assert.strictEqual(jobStatus.uploadProjection(row).text, '上传完成')
+})
+
+test('upload response without documentId is unknown, not success', function () {
+  const row = q.createLocalRow({ name: 'a.pdf', size: 1000 })
+  q.applyUploaded(row, {})
+  assert.strictEqual(row.stage, q.STAGE.UPLOAD_UNKNOWN)
+  assert.strictEqual(jobStatus.uploadProjection(row).text, '上传待核对',
+    '上传响应丢失：上传列独立显示待核对')
+})
+
+test('SUCCEEDED without verification is "result pending verification"', function () {
+  const row = q.createLocalRow({ name: 'a.pdf', size: 1 })
+  row.stage = q.STAGE.JOB_SUBMITTED
+  row.nativeState = 'SUCCEEDED'
+  row.verified = false
+  row.resultAvailable = false
+  assert.strictEqual(q.jobDisplayOf(row).text, '解析已结束，结果待核验',
+    'nativeState 完成不单独证明内容可用')
+  // TASK-CMP-STATUS-QUERY-03：完成判定只认**当前身份**的完整核验结论
+  assert.strictEqual(q.jobDisplayOf(row, { state: 'AVAILABLE' }).text, '解析完成')
+  assert.strictEqual(q.jobDisplayOf(row, { state: 'REJECTED' }).text, '解析完成，结果确证不可用')
+  assert.strictEqual(q.jobDisplayOf(row, { state: 'UNKNOWN' }).text, '解析完成，结果核验待核对')
+})
+
+test('job states map to distinct texts without fake percentages', function () {
+  const row = q.createLocalRow({ name: 'a.pdf', size: 1 })
+  row.stage = q.STAGE.JOB_SUBMITTED
+  const cases = {
+    QUEUED: '排队',
+    RUNNING: '解析中',
+    WAITING: '等待依赖',
+    FAILED: '解析失败',
+    CANCELLED: '已取消'
+  }
+  Object.keys(cases).forEach(function (nat) {
+    row.nativeState = nat
+    const d = q.jobDisplayOf(row)
+    assert.strictEqual(d.text, cases[nat], nat + ' 文案不符')
+    assert.ok(!/%/.test(d.text), nat + ' 不得伪造百分比')
+  })
+})
+
+test('merge keeps single row per documentId', function () {
+  const local = q.createLocalRow({ name: 'a.pdf', size: 10 })
+  local.documentId = 'DOC1'
+  local.stage = q.STAGE.JOB_SUBMITTED
+  local.cmpJobId = 'JOB1'
+  const merged = q.mergeRows([local], [{ documentId: 'DOC1', displayName: 'a.pdf' }])
+  assert.strictEqual(merged.length, 1, '不得出现本地行 + 服务器行两行')
+  assert.strictEqual(merged[0].cmpJobId, 'JOB1')
+  assert.strictEqual(merged[0].__local, true)
+})
+
+test('active local rows without documentId stay pinned above server rows', function () {
+  const uploading = q.createLocalRow({ name: 'b.pdf', size: 10 })
+  const merged = q.mergeRows([uploading], [
+    { documentId: 'DOC9', displayName: 'x.pdf' },
+    { documentId: 'DOC8', displayName: 'y.pdf' }
+  ])
+  assert.strictEqual(merged.length, 3)
+  assert.strictEqual(merged[0].clientUploadId, uploading.clientUploadId, '活动行固定在顶部')
+  assert.deepStrictEqual(merged.slice(1).map(function (r) { return r.documentId }), ['DOC9', 'DOC8'],
+    '服务器行顺序不变')
+})
+
+test('server summary restores job state after reload', function () {
+  const row = { documentId: 'DOC1', stage: q.STAGE.UPLOADED, cmpJobId: null, nativeState: null }
+  q.restoreFromServer(row, undefined)
+  row.latestJob = { cmpJobId: 'JOB9', nativeState: 'RUNNING', syncState: 'SYNCED', resultAvailable: false, verified: false }
+  q.restoreFromServer(row)
+  assert.strictEqual(row.cmpJobId, 'JOB9')
+  assert.strictEqual(row.nativeState, 'RUNNING')
+  assert.strictEqual(row.stage, q.STAGE.JOB_SUBMITTED)
+})
+
+test('list summary verified=false is not treated as fillable', function () {
+  const row = { documentId: 'DOC1' }
+  row.latestJob = { cmpJobId: 'JOB9', nativeState: 'SUCCEEDED', resultAvailable: true, verified: false }
+  q.restoreFromServer(row)
+  // .cux2 P1-3A：后端无 verified 字段；摘要**未经核验**，不得当作完成
+  assert.strictEqual(row.unverifiedSummary, true, '必须标记为未核验摘要')
+  assert.strictEqual(q.jobDisplayOf(row).text, '解析已结束，结果待核验')
+})
+
+test('polling is bounded with backoff and terminal-state aware', function () {
+  assert.strictEqual(q.shouldStopPolling(q.POLL_DEFAULTS.maxAttempts), true)
+  assert.strictEqual(q.shouldStopPolling(0), false)
+  const d0 = q.nextDelay(0)
+  const d3 = q.nextDelay(3)
+  assert.ok(d3 > d0, '退避必须递增')
+  assert.ok(q.nextDelay(100) <= q.POLL_DEFAULTS.maxDelayMs, '退避必须有上限')
+
+  // SUCCEEDED 但尚未取得核验结论 → 仍需一次查询（现场 UI04 发现：
+  // 否则列表"待核验"永远无法升级为"完成"）
+  const doneUnverified = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'SUCCEEDED', cmpJobId: 'J1' }
+  assert.strictEqual(q.isActive(doneUnverified), true, 'SUCCEEDED 未核验仍需查询一次')
+  // 已核验（resultAvailable 有结论）或本任务已查询过 → 终态不再轮询
+  const doneVerified = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'SUCCEEDED', cmpJobId: 'J1', resultAvailable: true }
+  assert.strictEqual(q.isActive(doneVerified), false, '已核验的终态不再轮询')
+  const doneQueried = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'SUCCEEDED', cmpJobId: 'J1', resultAvailable: false, verifiedForJobId: 'J1' }
+  assert.strictEqual(q.isActive(doneQueried), false, '本任务已查询过且明确不可用 → 不再轮询')
+  // .cux7 R7-1：标记属于**别的任务**时不得让新任务跳过核验
+  const staleMark = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'SUCCEEDED', cmpJobId: 'J2', resultAvailable: false, verifiedForJobId: 'J1' }
+  assert.strictEqual(q.isActive(staleMark), true, '旧任务的核验标记不得使新任务跳过核验')
+  const failed = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'FAILED' }
+  assert.strictEqual(q.isActive(failed), false, 'FAILED 为终态')
+  const running = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'RUNNING' }
+  assert.strictEqual(q.isActive(running), true)
+  const unknown = { stage: q.STAGE.UPLOAD_UNKNOWN }
+  assert.strictEqual(q.isActive(unknown), false, '待核对的传输不得自动重试')
+})
+
+test('file validation rejects non-pdf and oversize without sending', function () {
+  assert.strictEqual(q.validateFile({ name: 'a.docx', size: 1 }).ok, false)
+  assert.strictEqual(q.validateFile({ name: 'a.pdf', size: 999 }, 100).ok, false)
+  assert.strictEqual(q.validateFile({ name: 'A.PDF', size: 10 }, 100).ok, true)
+  assert.strictEqual(q.validateFile(null).ok, false)
+})
+
+test('local row with documentId is NOT dropped while server list is stale', function () {
+  // 缺陷回归：上传成功后、列表刷新前（或列表查询失败）服务器行尚不存在，
+  // 该行不得凭空消失——否则用户看不到自己刚上传的文档。
+  const local = q.createLocalRow({ name: 'a.pdf', size: 10 })
+  local.documentId = 'DOC1'
+  local.cmpJobId = 'JOB1'
+  local.stage = q.STAGE.JOB_SUBMITTED
+  assert.strictEqual(q.mergeRows([local], []).length, 1, '空服务器列表不得丢行')
+  assert.strictEqual(q.mergeRows([local], undefined).length, 1, '列表未加载不得丢行')
+  const merged = q.mergeRows([local], [{ documentId: 'OTHER' }])
+  assert.strictEqual(merged.length, 2, '其他服务器行插入后仍保留本地行')
+})
+
+console.log('---')
+console.log('passed=' + passed + ' failures=' + failures)
+process.exit(failures === 0 ? 0 : 1)
