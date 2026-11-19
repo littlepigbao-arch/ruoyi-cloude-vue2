@@ -257,10 +257,31 @@ function identityKey (id) {
     (id.manifestSha256 || '-')].join('|')
 }
 
+/**
+ * R2-2 [P1]：**生产身份形状**的键（jobId + attemptNo + manifestSha256）。
+ *
+ * `identityFromStructure` 返回 `{jobId,attemptNo,manifestSha256,cmpJobId}`，
+ * **不含 documentId**——用 `identityKey`（要求 documentId/cmpJobId）比较时，
+ * 有效身份与它自身比较也返回 null → false，导致正常成功图片被丢弃（复核反例）。
+ *
+ * 使用方：
+ *   - `sameVerificationIdentity` 改用本函数：只比较**结果版本三元组**；
+ *   - 资产写回核对要求 documentId/cmpJobId 时另行显式核对（不混用）。
+ */
+function resultVersionKey (id) {
+  if (!id) return null
+  const jobId = id.jobId || null
+  const attemptNo = (id.attemptNo === undefined || id.attemptNo === null) ? null : id.attemptNo
+  const sha = id.manifestSha256 || null
+  if (!jobId && attemptNo === null && !sha) return null
+  return [jobId || '-', attemptNo === null ? '-' : attemptNo, sha || '-'].join('|')
+}
+
 function sameVerificationIdentity (a, b) {
-  const ka = identityKey(a)
-  const kb = identityKey(b)
-  return !!ka && ka === kb
+  // R2-2 [P1]：改用生产身份形状键，兼容 identityFromStructure（无 documentId）。
+  const ka = resultVersionKey(a)
+  const kb = resultVersionKey(b)
+  return !!ka && ka !== '-' && ka === kb
 }
 
 /**
@@ -344,6 +365,7 @@ module.exports = {
   resultIdentityOf: resultIdentityOf,
   identityKey: identityKey,
   sameVerificationIdentity: sameVerificationIdentity,
+  resultVersionKey: resultVersionKey,
   identityOfResponse: identityOfResponse,
   verificationOutcome: verificationOutcome,
   verificationStillValid: verificationStillValid,

@@ -69,18 +69,22 @@ test('upload response without documentId is unknown, not success', function () {
     '上传响应丢失：上传列独立显示待核对')
 })
 
-test('SUCCEEDED without verification is "result pending verification"', function () {
+test('SUCCEEDED shows task-terminal "解析完成" without list-side verification', function () {
+  // TASK-CMP-READ-PERFORMANCE-04 §5.2：**本批有意改变**——列表的"解析完成"
+  // 只表示任务执行终态，不再为了这一行文案强制逐行完整核验。
+  // 结果完整性改由详情页按用户操作核验（列表既不置 resultAvailable，也不给核验时间）。
   const row = q.createLocalRow({ name: 'a.pdf', size: 1 })
   row.stage = q.STAGE.JOB_SUBMITTED
   row.nativeState = 'SUCCEEDED'
-  row.verified = false
   row.resultAvailable = false
-  assert.strictEqual(q.jobDisplayOf(row).text, '解析已结束，结果待核验',
-    'nativeState 完成不单独证明内容可用')
-  // TASK-CMP-STATUS-QUERY-03：完成判定只认**当前身份**的完整核验结论
-  assert.strictEqual(q.jobDisplayOf(row, { state: 'AVAILABLE' }).text, '解析完成')
-  assert.strictEqual(q.jobDisplayOf(row, { state: 'REJECTED' }).text, '解析完成，结果确证不可用')
-  assert.strictEqual(q.jobDisplayOf(row, { state: 'UNKNOWN' }).text, '解析完成，结果核验待核对')
+  assert.strictEqual(q.jobDisplayOf(row).text, '解析完成',
+    '任务终态即显示解析完成（含义仅限任务执行结束）')
+  assert.strictEqual(row.resultAvailable, false, '列表不得夸大结果可用性')
+  // FAILED / CANCELLED 同样读库展示，不改造成"还在解析"
+  const failed = Object.assign({}, row, { nativeState: 'FAILED' })
+  assert.strictEqual(q.jobDisplayOf(failed).text, '解析失败')
+  const cancelled = Object.assign({}, row, { nativeState: 'CANCELLED' })
+  assert.strictEqual(q.jobDisplayOf(cancelled).text, '已取消')
 })
 
 test('job states map to distinct texts without fake percentages', function () {
@@ -138,9 +142,13 @@ test('list summary verified=false is not treated as fillable', function () {
   const row = { documentId: 'DOC1' }
   row.latestJob = { cmpJobId: 'JOB9', nativeState: 'SUCCEEDED', resultAvailable: true, verified: false }
   q.restoreFromServer(row)
-  // .cux2 P1-3A：后端无 verified 字段；摘要**未经核验**，不得当作完成
+  // .cux2 P1-3A：后端无 verified 字段；摘要**未经核验**，不得带来核验结论
   assert.strictEqual(row.unverifiedSummary, true, '必须标记为未核验摘要')
-  assert.strictEqual(q.jobDisplayOf(row).text, '解析已结束，结果待核验')
+  // TASK-CMP-READ-PERFORMANCE-04 §5.2：**本批有意改变**——列表"解析完成"只表示任务终态，
+  // 但摘要本身仍不得升级为"结果可用"（不置 resultAvailable 结论）。
+  assert.strictEqual(q.jobDisplayOf(row).text, '解析完成')
+  assert.strictEqual(row.resultAvailableFromSummary, true, '摘要记录仅供参考')
+  assert.notStrictEqual(row.verificationState, 'AVAILABLE', '摘要不得产生核验结论')
 })
 
 test('polling is bounded with backoff and terminal-state aware', function () {
@@ -151,17 +159,21 @@ test('polling is bounded with backoff and terminal-state aware', function () {
   assert.ok(d3 > d0, '退避必须递增')
   assert.ok(q.nextDelay(100) <= q.POLL_DEFAULTS.maxDelayMs, '退避必须有上限')
 
-  // SUCCEEDED 但尚未取得核验结论 → 仍需一次查询（现场 UI04 发现：
-  // 否则列表"待核验"永远无法升级为"完成"）
+  // TASK-CMP-READ-PERFORMANCE-04 §5.2：**本批有意改变**——终态一律停止轮询。
+  // 旧实现为"到达 SUCCEEDED 后补一次完整核验"让 SUCCEEDED 保持活动，
+  // 会对列表里每个已结束任务发 getParseJob/full。
   const doneUnverified = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'SUCCEEDED', cmpJobId: 'J1' }
-  assert.strictEqual(q.isActive(doneUnverified), true, 'SUCCEEDED 未核验仍需查询一次')
-  // 已核验（resultAvailable 有结论）或本任务已查询过 → 终态不再轮询
+  assert.strictEqual(q.isActive(doneUnverified), false, 'SUCCEEDED 为终态，不再轮询')
   const doneVerified = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'SUCCEEDED', cmpJobId: 'J1', resultAvailable: true }
   assert.strictEqual(q.isActive(doneVerified), false, '已核验的终态不再轮询')
   const doneQueried = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'SUCCEEDED', cmpJobId: 'J1', resultAvailable: false, verifiedForJobId: 'J1' }
-  assert.strictEqual(q.isActive(doneQueried), false, '本任务已查询过且明确不可用 → 不再轮询')
-  // .cux7 R7-1：标记属于**别的任务**时不得让新任务跳过核验
-  const staleMark = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'SUCCEEDED', cmpJobId: 'J2', resultAvailable: false, verifiedForJobId: 'J1' }
+  assert.strictEqual(q.isActive(doneQueried), false, '终态不再轮询')
+  // 非终态（RUNNING/QUEUED）仍必须轮询——这是本批保留的核心行为
+  assert.strictEqual(q.isActive({ stage: q.STAGE.JOB_SUBMITTED, nativeState: 'RUNNING', cmpJobId: 'J1' }), true,
+    '非终态必须继续轮询')
+  // .cux7 R7-1：标记属于**别的任务**时不得让新任务跳过核验（本断言意图保留，
+  // 改在非终态上验证：跨任务标记不影响活动判定）
+  const staleMark = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'RUNNING', cmpJobId: 'J2', resultAvailable: false, verifiedForJobId: 'J1' }
   assert.strictEqual(q.isActive(staleMark), true, '旧任务的核验标记不得使新任务跳过核验')
   const failed = { stage: q.STAGE.JOB_SUBMITTED, nativeState: 'FAILED' }
   assert.strictEqual(q.isActive(failed), false, 'FAILED 为终态')

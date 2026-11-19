@@ -30,6 +30,11 @@ const STATUS_QUERY_TIMEOUT_MS = 10000
 const REQUIREMENT_TIMEOUT_MS = RESULT_VERIFY_TIMEOUT_MS
 const STRUCTURE_TIMEOUT_MS = RESULT_VERIFY_TIMEOUT_MS
 
+// TASK-CMP-READ-PERFORMANCE-04 §6.2：**三类资产**（普通 / 按结果身份 / 历史属性）统一使用
+// 资产读取时限。原先它们沿用默认 10 秒，批量排队时必然先超时而后端仍在读。
+// **只作用于这三类资产接口**，不改平台全局 Axios，也不改创建/取消的时限。
+const ASSET_TIMEOUT_MS = 120000
+
 // 同键在途共享（§5.2）：只合并**同一操作+同一规范参数（+完整身份）**的在途请求，
 // 不同操作的响应绝不互相顶替。结束即移除，不是长期缓存。
 const flights = createFlightCoalesce()
@@ -104,16 +109,28 @@ async function requestJson (config) {
 }
 
 async function requestBlob (config) {
+  // 与 requestJson 同口径的诊断：资产/PDF 是字节流，同样需要区分
+  // "等待超时 / 连接不可达 / 上游 5xx"，否则页面只能显示一个笼统的坏图标。
+  const startedAt = Date.now()
+  let result
   try {
     const response = await instance({ ...config, responseType: 'blob' })
     const status = response.status
     if (status === 200 || status === 206) {
-      return ok(response.data)
+      result = ok(response.data)
+    } else {
+      result = Object.assign(
+        classifyHttp({ httpStatus: status, message: '文件响应状态异常' }),
+        { responseStatus: status }
+      )
     }
-    return classifyHttp({ httpStatus: status, message: '文件响应状态异常' })
   } catch (err) {
-    return classifyAxiosError(err)
+    // 缺陷修复：classifyAxiosError 是 async，**必须 await**，
+    // 否则这里拿到的是 Promise，会把 blob 端点的全部错误分类/业务码丢掉。
+    result = await classifyAxiosError(err)
   }
+  // 诊断按"本次请求的时限"判定（排队的请求不会走到这里，见 assetQueue）
+  return diagnose(result, config, startedAt)
 }
 
 export function listDocuments (params) {
@@ -200,7 +217,12 @@ export function getStructure (documentId) {
 }
 
 export function getAsset (documentId, assetId) {
-  return requestBlob({ method: 'get', url: '/v1/documents/' + encodeURIComponent(documentId) + '/assets/' + encodeURIComponent(assetId) })
+  return requestBlob({
+    method: 'get',
+    url: '/v1/documents/' + encodeURIComponent(documentId) + '/assets/' + encodeURIComponent(assetId),
+    timeout: ASSET_TIMEOUT_MS,
+    _cmpOp: 'asset-plain'
+  })
 }
 
 // range：可选 {Range:'bytes=a-b'}（见 ./range.js buildRangeHeader）
@@ -272,7 +294,9 @@ export function getPropertyValueAsset (documentId, valueId, assetId) {
   return requestBlob({
     method: 'get',
     url: '/v1/documents/' + encodeURIComponent(documentId) + '/property-values/' +
-      encodeURIComponent(valueId) + '/assets/' + encodeURIComponent(assetId)
+      encodeURIComponent(valueId) + '/assets/' + encodeURIComponent(assetId),
+    timeout: ASSET_TIMEOUT_MS,
+    _cmpOp: 'asset-history'
   })
 }
 
@@ -301,6 +325,7 @@ export function getResultAsset (documentId, assetId, identity) {
     method: 'get',
     url: '/v1/documents/' + encodeURIComponent(documentId) + '/result-assets/' +
       encodeURIComponent(assetId) + q,
+    timeout: ASSET_TIMEOUT_MS,
     _cmpOp: 'result-asset',
     _cmpFlight: {
       kind: KIND.RESULT_ASSET,

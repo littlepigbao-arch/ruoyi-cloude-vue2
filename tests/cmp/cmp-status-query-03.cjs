@@ -253,11 +253,14 @@ async function settle (vm, tries) {
   })
 
   // ============================================================ SQ08 SUCCEEDED → 一次核验 → 可用；不无限重做
-  await test('SQ08 SUCCEEDED triggers exactly one full verification; conclusion not repeated', async function () {
+  await test('SQ08 列表：到达 SUCCEEDED 也不触发 full（§5.2 有意改变）', async function () {
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：**本批有意改变**。
+    // 旧断言要求"SUCCEEDED 触发恰好一次 full"；本批要求列表**永不**发起 full。
+    // 完整核验（去重/并发/换代）改由 cmp-detail-verify.cjs 在详情页真实方法上验证。
     resetApi({
       list: serverRows([{ documentId: 'D1', uploadStatus: 'STORED', latestJob: { cmpJobId: 'J1', nativeState: 'RUNNING' } }]),
       status: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J1', nativeState: 'SUCCEEDED', syncState: 'SYNCED', resultVerification: 'NOT_CHECKED', resultAvailable: false } }) },
-      full: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J1', nativeState: 'SUCCEEDED', resultVerification: 'CHECKED', resultAvailable: true } }) }
+      full: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J1', nativeState: 'SUCCEEDED', resultAvailable: true } }) }
     })
     const vm = mountWorkbench()
     await vm.loadDocuments()
@@ -265,24 +268,24 @@ async function settle (vm, tries) {
     while (vm.polling) await tick(5)
     vm.pollAttempt = 0
     await vm.tickPoll()
-    await settle(vm)
+    await tick(30)
+    assert.strictEqual(viewLog.filter(function (v) { return v.view === 'full' }).length, 0,
+      '列表不得发起完整核验')
     const row = vm.rowList[0]
-    assert.strictEqual(row.verificationState, 'AVAILABLE')
-    assert.strictEqual(vm.parseOf(row).text, '解析完成')
-    const fullCount = viewLog.filter(function (v) { return v.view === 'full' }).length
-    assert.strictEqual(fullCount, 1, '同一身份只做一次完整核验')
-    // 再轮询一次：不得重做完整核验
+    assert.strictEqual(vm.parseOf(row).text, '解析完成', '任务终态显示为解析完成')
+    assert.strictEqual(row.verificationState || null, null, '列表不产生核验结论')
+    // 再轮询：仍然没有 full
+    vm.polling = false
     await vm.tickPoll()
-    await settle(vm)
-    assert.strictEqual(viewLog.filter(function (v) { return v.view === 'full' }).length, 1, '不得在后台无限重做整份核验')
+    await tick(20)
+    assert.strictEqual(viewLog.filter(function (v) { return v.view === 'full' }).length, 0)
     vm.$destroy()
   })
 
-  await test('SQ08 failed verification shows honest state, not success', async function () {
+  await test('SQ08 列表：同步失败不改任务为失败、也不发起核验', async function () {
     resetApi({
-      list: serverRows([{ documentId: 'D1', latestJob: { cmpJobId: 'J1', nativeState: 'SUCCEEDED' } }]),
-      status: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J1', nativeState: 'SUCCEEDED', resultVerification: 'NOT_CHECKED', resultAvailable: false } }) },
-      full: function () { return Promise.resolve({ ok: false, kind: 'NETWORK', diagnosis: 'REQUEST_TIMEOUT', message: 'timeout', httpStatus: 0 }) }
+      list: serverRows([{ documentId: 'D1', latestJob: { cmpJobId: 'J1', nativeState: 'RUNNING' } }]),
+      status: function () { return Promise.resolve({ ok: false, kind: 'NETWORK', diagnosis: 'REQUEST_TIMEOUT', message: 'timeout', httpStatus: 0 }) }
     })
     const vm = mountWorkbench()
     await vm.loadDocuments()
@@ -290,11 +293,13 @@ async function settle (vm, tries) {
     while (vm.polling) await tick(5)
     vm.pollAttempt = 0
     await vm.tickPoll()
-    await settle(vm)
+    await tick(20)
     const row = vm.rowList[0]
-    assert.strictEqual(row.verificationState, 'UNKNOWN')
-    assert.notStrictEqual(vm.parseOf(row).text, '解析完成', '核验未知不得显示完成')
-    assert.strictEqual(row.resultAvailable, false)
+    assert.strictEqual(row.syncState, 'UNKNOWN')
+    assert.notStrictEqual(row.nativeState, 'FAILED', '网络失败不得改写任务为失败')
+    assert.ok(/同步待核对/.test(vm.parseOf(row).text))
+    assert.strictEqual(viewLog.filter(function (v) { return v.view === 'full' }).length, 0,
+      '同步失败也不得触发完整核验')
     vm.$destroy()
   })
 
@@ -432,12 +437,15 @@ async function settle (vm, tries) {
     assert.strictEqual(shown2.resultAvailable, false)
   })
 
-  // ============================================================ SQ12 列表摘要不得升级/清空结论
-  await test('SQ12 light status refresh neither upgrades nor clears an established conclusion', async function () {
+  // ============================================================ SQ12 列表摘要不得升级核验结论
+  await test('SQ12 列表刷新既不清空也不伪造核验结论（§5.2 后列表不持有核验结论）', async function () {
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：列表不再执行完整核验，因此"已确认可用"这个结论
+    // 在列表侧不再产生。原断言（轻量刷新不得清空既有结论）的保护意图保留在**详情页**：
+    // 见 cmp-detail-verify.cjs 的"结论只在当前身份下有效"。
+    // 列表侧保留的等价保护：反复刷新/轮询既不会产生核验结论，也不会把摘要升级为可用。
     resetApi({
       list: serverRows([{ documentId: 'D1', latestJob: { cmpJobId: 'J1', nativeState: 'SUCCEEDED' } }]),
-      status: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J1', nativeState: 'SUCCEEDED', resultVerification: 'NOT_CHECKED', resultAvailable: false } }) },
-      full: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J1', nativeState: 'SUCCEEDED', resultVerification: 'CHECKED', resultAvailable: true } }) }
+      status: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J1', nativeState: 'SUCCEEDED', resultVerification: 'NOT_CHECKED', resultAvailable: false } }) }
     })
     const vm = mountWorkbench()
     await vm.loadDocuments()
@@ -445,13 +453,14 @@ async function settle (vm, tries) {
     while (vm.polling) await tick(5)
     vm.pollAttempt = 0
     await vm.tickPoll()
-    await settle(vm)
-    assert.strictEqual(vm.rowList[0].verificationState, 'AVAILABLE')
-    // 列表刷新 + 轻量轮询
+    await tick(20)
+    assert.strictEqual(vm.rowList[0].verificationState || null, null, '列表不产生核验结论')
     await vm.loadDocuments()
+    vm.polling = false
     await vm.tickPoll()
-    await settle(vm)
-    assert.strictEqual(vm.rowList[0].verificationState, 'AVAILABLE', '已确认可用不得被轻量摘要清空')
+    await tick(20)
+    assert.strictEqual(vm.rowList[0].verificationState || null, null)
+    assert.notStrictEqual(vm.rowList[0].resultAvailable, true, '摘要不得升级为可用')
     assert.strictEqual(vm.parseOf(vm.rowList[0]).text, '解析完成')
     vm.$destroy()
   })
@@ -460,7 +469,60 @@ async function settle (vm, tries) {
     const row = { documentId: 'D1', latestJob: { cmpJobId: 'J1', nativeState: 'SUCCEEDED', resultAvailable: true } }
     const state = queue.mergeRows([], [row], {})[0]
     assert.strictEqual(state.verificationState, null, '摘要不得带来核验结论')
-    assert.strictEqual(queue.jobDisplayOf(state, null).text, '解析已结束，结果待核验')
+    // §5.2：文案为任务终态；但摘要仍不得宣称结果可用
+    assert.strictEqual(queue.jobDisplayOf(state, null).text, '解析完成')
+    assert.notStrictEqual(state.resultAvailable, true, '摘要不得升级为结果可用')
+  })
+
+  // ============================================================ SQ13 终态零轮询（强断言）
+  await test('SQ13 终态行：tickPoll 不派发任何查询（含 SUCCEEDED/FAILED/CANCELLED）', async function () {
+    // 强断言：不是"额度用尽才不查"，而是**终态本身就不进入派发集合**。
+    // 若把 SUCCEEDED 放回活动集合，本用例会立刻失败（判别力由注入验证）。
+    resetApi({
+      list: serverRows([
+        { documentId: 'D1', latestJob: { cmpJobId: 'JS', nativeState: 'SUCCEEDED' } },
+        { documentId: 'D2', latestJob: { cmpJobId: 'JF', nativeState: 'FAILED' } },
+        { documentId: 'D3', latestJob: { cmpJobId: 'JC', nativeState: 'CANCELLED' } }
+      ]),
+      status: function (jobId) { return Promise.resolve({ ok: true, data: { cmpJobId: jobId, nativeState: 'SUCCEEDED', syncState: 'SYNCED' } }) }
+    })
+    const vm = mountWorkbench()
+    await vm.loadDocuments()
+    vm.stopPolling()
+    while (vm.polling) await tick(5)
+    const before = calls.job
+    vm.pollAttempt = 0
+    vm.polling = false
+    await vm.tickPoll()
+    await tick(30)
+    assert.strictEqual(calls.job, before, '三个终态行都不得被查询')
+    assert.strictEqual(vm.schedulePoll(), undefined)
+    assert.strictEqual(vm.pollTimer, null, '全页终态时不得再排定时器')
+    const labels = vm.rowList.map(function (r) { return vm.parseOf(r).text })
+    assert.deepStrictEqual(labels, ['解析完成', '解析失败', '已取消'])
+    vm.$destroy()
+  })
+
+  await test('SQ13 手动刷新只同步非终态行（终态零查询）', async function () {
+    resetApi({
+      list: serverRows([
+        { documentId: 'D1', latestJob: { cmpJobId: 'JS', nativeState: 'SUCCEEDED' } },
+        { documentId: 'D2', latestJob: { cmpJobId: 'JR', nativeState: 'RUNNING' } }
+      ]),
+      status: function (jobId) { return Promise.resolve({ ok: true, data: { cmpJobId: jobId, nativeState: 'RUNNING', syncState: 'SYNCED' } }) }
+    })
+    const vm = mountWorkbench()
+    await vm.loadDocuments()
+    vm.stopPolling()
+    while (vm.polling) await tick(5)
+    const before = calls.job
+    await vm.manualRefresh()
+    await tick(20)
+    const asked = viewLog.slice(viewLog.length - (calls.job - before)).map(function (v) { return v.jobId })
+    assert.deepStrictEqual(asked, ['JR'], '手动刷新只能查询非终态行（实得 ' + JSON.stringify(asked) + '）')
+    assert.strictEqual(viewLog.filter(function (v) { return v.view === 'full' }).length, 0,
+      '手动刷新不得发起完整核验')
+    vm.$destroy()
   })
 
   // ============================================================ SQ13 轮询有界/公平/离页停止

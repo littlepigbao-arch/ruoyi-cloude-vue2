@@ -243,6 +243,7 @@
 
 <script>
 import cmpApi from '@/api/cmp/request'
+import { createAssetQueue, createCmpLoader, ASSET_KIND } from '@/api/cmp/assetQueue'
 import { readFailureLabel } from '@/api/cmp/errors'
 import {
   progress,
@@ -280,7 +281,10 @@ export default {
     // 概览与预览都依赖服务端完整核验，结论已知不可用时无需再发长请求，直接如实说明。
     verificationState: { type: String, default: null },
     // 父页正在做完整核验（超时上限 120s）：面板显示"等待核验"，不用 10s 提前判失败
-    resultLoading: { type: Boolean, default: false }
+    resultLoading: { type: Boolean, default: false },
+    // TASK-CMP-READ-PERFORMANCE-04 §6.2：**页面级共享资产队列**（详情页创建，面板与穿梭框复用）。
+    // 不传时面板自建一个（保持既有单独使用场景可用）。
+    assetQueue: { type: Object, default: null }
   },
   data () {
     return {
@@ -437,6 +441,14 @@ export default {
       if (!this.overviewError && !this.verificationState) return 'info'
       return 'warning'
     }
+  },
+  created () {
+    // 优先复用父页共享队列（保证详情/面板/穿梭框合计并发 ≤ 2）
+    this.queue = this.assetQueue || createAssetQueue({
+      limit: 2,
+      timeoutMs: 120000,
+      loader: createCmpLoader(cmpApi, 120000)
+    })
   },
   watch: {
     documentId: {
@@ -641,7 +653,12 @@ export default {
     },
     /** 按结果身份读取预览图（.cux3 P2-1）：绝不退回最新资产。 */
     getDialogPreviewAsset (assetId, identity) {
-      return cmpApi.getResultAsset(this.documentId, assetId, identity)
+      // TASK-CMP-READ-PERFORMANCE-04 §6.2：穿梭弹窗的预览图也走**页面共享队列**。
+      // 原先这里直接调 cmpApi 并发发出，弹窗一开就与面板/详情叠加，突破合计并发 2。
+      const req = this.queue.request(ASSET_KIND.RESULT_IDENTITY,
+        { documentId: this.documentId, assetId: assetId }, identity)
+      return req.promise.then(function (blob) { return { ok: true, data: blob } },
+        function (err) { return { ok: false, code: (err && err.code) || 'READ_FAILED', message: (err && err.message) || '' } })
     },
     /**
      * 弹窗内保存：把请求交给既有的未结算/未知保护路径，
@@ -972,12 +989,15 @@ export default {
     ensurePreviewImage (assetId, identity) {
       if (!assetId || this.previewAssetUrls[assetId]) return
       const token = this.itemFlight.begin()
-      cmpApi.getResultAsset(this.documentId, assetId, identity).then((res) => {
+      // §6.2：按结果身份的资产走**共享队列**（键含完整身份，不同版本不串图）
+      const req = this.queue.request(ASSET_KIND.RESULT_IDENTITY,
+        { documentId: this.documentId, assetId: assetId }, identity)
+      req.promise.then((blob) => {
         if (!this.itemFlight.isCurrent(token)) return
-        if (res.ok && res.data && typeof URL !== 'undefined') {
-          this.$set(this.previewAssetUrls, assetId, URL.createObjectURL(res.data))
+        if (blob && typeof URL !== 'undefined') {
+          this.$set(this.previewAssetUrls, assetId, URL.createObjectURL(blob))
         }
-      }).finally(() => {
+      }).catch(() => { /* 状态由队列记录，页面按需展示 */ }).finally(() => {
         this.itemFlight.end(token)
       })
     },
@@ -996,20 +1016,24 @@ export default {
     ensureHistoryImage (valueId, assetId, epoch) {
       if (!valueId || !assetId || this.historyAssetUrls[assetId]) return
       const token = this.itemFlight.begin()
-      cmpApi.getPropertyValueAsset(this.documentId, valueId, assetId).then((res) => {
-        // 复核 .cir2 P1-1：落地前核对代次与当前视图身份——旧版本晚到的响应
-        // 不得写入新版本视图，也不得创建 object URL（防串图，同时防泄漏）
+      // §6.2：历史资产走**页面共享队列**（键含 valueId，不同历史版本不互相顶替）。
+      // 代次/身份核对保持在**写回处**——旧版本晚到的响应仍不得写入新视图。
+      const req = this.queue.request(ASSET_KIND.HISTORY_VALUE,
+        { documentId: this.documentId, valueId: valueId, assetId: assetId })
+      req.promise.then((blob) => {
+        // 复核 .cir2 P1-1：落地前核对代次与当前视图身份
         if (epoch !== this.historyEpoch) return
         if (!this.historyView || this.historyView.valueId !== valueId) return
         if (!this.itemFlight.isCurrent(token)) return
-        if (res.ok && res.data && typeof URL !== 'undefined') {
-          this.$set(this.historyAssetUrls, assetId, URL.createObjectURL(res.data))
-        } else if (!res.ok) {
-          // 复核 .cir2 P2-2：来源对象读取失败明确记录为不可回查/核验失败，
-          // 不用加载中状态永久遮掩
-          this.historySourceError = '[' + res.kind + '] 来源对象读取失败：' +
-            '该版本来源不可回查或核验未通过（' + res.message + '）'
+        if (blob && typeof URL !== 'undefined') {
+          this.$set(this.historyAssetUrls, assetId, URL.createObjectURL(blob))
         }
+      }).catch((err) => {
+        if (epoch !== this.historyEpoch) return
+        if (!this.historyView || this.historyView.valueId !== valueId) return
+        // 复核 .cir2 P2-2：读取失败明确记录，不用加载中状态永久遮掩
+        this.historySourceError = '来源对象读取失败：该版本来源不可回查或核验未通过（' +
+          ((err && err.message) || '') + '）'
       }).finally(() => {
         this.itemFlight.end(token)
       })

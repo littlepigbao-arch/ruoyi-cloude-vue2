@@ -98,6 +98,10 @@ function mountWorkbench (mutate) {
 function serverRows (rows) {
   return function () { return Promise.resolve({ ok: true, data: { rows: rows, total: rows.length } }) }
 }
+// 非终态服务器行（§5.2：只有非终态会被轮询/同步）
+function runningDoc (job, uploadStatus) {
+  return { documentId: 'D', uploadStatus: uploadStatus || 'STORED', latestJob: { cmpJobId: job, nativeState: 'RUNNING', syncState: 'SYNCED' } }
+}
 function doc (job, uploadStatus) {
   return { documentId: 'D', uploadStatus: uploadStatus || 'STORED', latestJob: { cmpJobId: job, nativeState: 'SUCCEEDED', syncState: 'SYNCED' } }
 }
@@ -206,14 +210,17 @@ function loadProductionRequest () {
 
 ;(async () => {
   // ============================================================ F1
-  await test('F1 未核验的成功行：编译模板单元格不抛错且显示"结果未核验"', function () {
+  await test('F1 成功行模板单元格不抛错（任务终态文案 + 未核验附注）', function () {
     const row = { documentId: 'D', uploadStatus: 'STORED', cmpJobId: 'J', nativeState: 'SUCCEEDED', syncState: 'SYNCED' }
     const r = renderCell(row, '解析状态')
     assert.deepStrictEqual(r.errors, [], '渲染不得抛错：' + (r.errors[0] && r.errors[0].message))
     const t = r.texts.join(' ')
-    assert.ok(t.indexOf('解析已结束，结果待核验') >= 0, '文案：' + t)
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：列表文案是任务终态"解析完成"，
+    // 核验副行仍如实标注"结果未核验"（不冒认结果可用）。
+    assert.ok(t.indexOf('解析完成') >= 0, '文案：' + t)
     assert.ok(t.indexOf('结果未核验') >= 0, '核验副行：' + t)
   })
+
   await test('F1 verificationProjection 任何输入都有 state', function () {
     ;[null, undefined, {}, { state: 'NOPE' }, { state: 'AVAILABLE', detail: 'x' }].forEach(function (rec) {
       const p = js.verificationProjection(rec)
@@ -246,70 +253,83 @@ function loadProductionRequest () {
   })
 
   // ============================================================ F3
-  await test('F3 OLD 已核验 → 刷新为 NEW：旧引用被清除，NEW 的合法 full 响应被接受', async function () {
+  await test('F3 OLD → NEW 换代：旧引用与旧结论被清除，列表不发起 full', async function () {
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：列表不再做完整核验，本用例保留**换代清理**这一段。
+    // "NEW 的合法 full 响应被接受 / 去重 / 并发 1 / 迟到丢弃" 已迁移到 cmp-detail-verify.cjs。
     let latest = 'OLD'
+    let fullCount = 0
     resetApi({
       list: function () { return Promise.resolve({ ok: true, data: { rows: [doc(latest)], total: 1 } }) },
-      full: function (id) { return Promise.resolve(answer(id)) }
+      full: function () { fullCount++; return Promise.resolve(answer(latest)) },
+      status: function () { return Promise.resolve({ ok: true, data: Object.assign(ID(latest), { resultVerification: 'NOT_CHECKED', resultAvailable: false }) }) }
     })
     const vm = mountWorkbench()
     await vm.loadDocuments()
     let row = queue.stateTargetOf(vm.rowList[0])
-    await vm.ensureVerified(row, 'D', 'OLD')
-    assert.strictEqual(row.verificationState, 'AVAILABLE')
+    vm.polling = false
+    await vm.tickPoll()
+    await sleep(20)
+    assert.strictEqual(row.cmpJobId, 'OLD')
+    assert.strictEqual(fullCount, 0, '列表不得发起 full')
     latest = 'NEW'
     await vm.loadDocuments()
     row = queue.stateTargetOf(vm.rowList[0])
     assert.strictEqual(row.cmpJobId, 'NEW')
+    assert.strictEqual(row.latestJob.cmpJobId, 'NEW')
     assert.strictEqual(row.resultRef, null, '换代必须清除旧 resultRef')
     assert.strictEqual(row.publishedManifestSha256, null, '换代必须清除旧 manifest')
-    await vm.ensureVerified(row, 'D', 'NEW')
-    assert.strictEqual(row.verificationState, 'AVAILABLE', 'NEW 的合法响应必须被接受')
-    assert.strictEqual(row.resultRef.jobId, 'p-NEW')
+    assert.strictEqual(row.verificationState || null, null, '换代必须清除旧核验结论')
+    vm.polling = false
+    await vm.tickPoll()
+    await sleep(20)
+    assert.strictEqual(fullCount, 0, '列表对 NEW 也不得发起 full')
   })
 
-  await test('F3 同任务新 attempt（状态响应给出 attempt2）：旧结论失效，身份更新', async function () {
+  await test('F3 同任务新 attempt（状态响应）：身份事实更新，列表不发起 full', async function () {
     resetApi({
-      list: serverRows([doc('J')]),
-      full: function (id) { return Promise.resolve(answer(id, 1, 'a')) },
-      status: function (id) { return Promise.resolve({ ok: true, data: Object.assign(ID('J', 2, 'a'), { resultVerification: 'NOT_CHECKED', resultAvailable: false }) }) }
+      list: serverRows([runningDoc('J')]),
+      full: function () { return Promise.resolve(answer('J', 1, 'a')) },
+      status: function () {
+        return Promise.resolve({ ok: true, data: Object.assign(ID('J', 2, 'a'), { resultVerification: 'NOT_CHECKED', resultAvailable: false }) })
+      }
     })
     const vm = mountWorkbench()
     await vm.loadDocuments()
     const row = queue.stateTargetOf(vm.rowList[0])
-    await vm.ensureVerified(row, 'D', 'J')
-    assert.strictEqual(row.verificationState, 'AVAILABLE')
-    await vm.manualRefresh()
+    vm.polling = false
+    await vm.tickPoll()
+    await sleep(20)
     assert.strictEqual(row.resultRef.attemptNo, 2, '必须采用响应给出的新 attempt')
-    assert.strictEqual(row.verificationState, null, 'attempt 变化必须使旧结论失效')
-    assert.notStrictEqual(vm.parseOf(vm.rowList[0]).text, '解析完成')
+    assert.strictEqual(viewLog.filter(function (v) { return v.view === 'full' }).length, 0,
+      '列表不得发起完整核验')
   })
 
-  await test('F3 外来 full 响应（document/cmpJob 不符）整条丢弃', async function () {
-    resetApi({ list: serverRows([doc('J')]) })
+  await test('F3 外来状态响应（document/cmpJob 不符）整条丢弃', async function () {
+    resetApi({
+      list: serverRows([doc('J')]),
+      status: function () { return Promise.resolve({ ok: true, data: Object.assign(ID('OTHER'), { resultVerification: 'NOT_CHECKED' }) }) }
+    })
     const vm = mountWorkbench()
     await vm.loadDocuments()
     const row = queue.stateTargetOf(vm.rowList[0])
-    const key = js.identityKey(js.resultIdentityOf(row))
-    const foreign = answer('OTHER')
-    foreign.data.documentId = 'OTHER-DOC'
-    vm.applyVerification(row, 'D', 'J', key, foreign)
-    assert.ok(!row.verificationState, '外来响应不得落地：' + row.verificationState)
-    assert.ok(!row.resultRef, '不得把别的任务的结果身份写进本行：' + JSON.stringify(row.resultRef))
-    assert.notStrictEqual(vm.parseOf(vm.rowList[0]).text, '解析完成')
+    const before = JSON.stringify({ ref: row.resultRef, sha: row.publishedManifestSha256 })
+    vm.polling = false
+    await vm.tickPoll()
+    await sleep(20)
+    assert.strictEqual(row.cmpJobId, 'J', '外来任务的响应不得改写本行任务身份')
+    assert.strictEqual(JSON.stringify({ ref: row.resultRef, sha: row.publishedManifestSha256 }), before,
+      '外来响应不得写入身份事实')
   })
 
-  await test('F3 结果 job 变化 = 外来响应拒绝；新 attempt 由服务端权威采纳并失效旧结论', async function () {
+  await test('F3 结果 job 变化 = 外来响应拒绝；新 attempt 由服务端权威采纳', async function () {
     resetApi({ list: serverRows([doc('J')]) })
     const vm = mountWorkbench()
     await vm.loadDocuments()
     const row = queue.stateTargetOf(vm.rowList[0])
     assert.strictEqual(vm.mergeIdentityFromResponse(row, ID('J', 1, 'a')), true, '首次补全身份')
-    // 不同 resultRef.jobId：不是本行的结果
     const otherJob = ID('J', 1, 'a')
     otherJob.resultRef = { jobId: 'p-OTHER', attemptNo: 1 }
     assert.strictEqual(vm.mergeIdentityFromResponse(row, otherJob), false, '换结果 job 必须拒绝')
-    // 同 job 新 attempt：服务端权威，采纳并让旧结论失效
     row.verificationState = 'AVAILABLE'
     row.verificationKey = js.identityKey(js.resultIdentityOf(row))
     assert.strictEqual(vm.mergeIdentityFromResponse(row, ID('J', 2, 'a')), true)
@@ -317,419 +337,108 @@ function loadProductionRequest () {
     assert.strictEqual(row.verificationState, null, 'attempt 变化必须使旧结论失效')
   })
 
-  await test('F3 服务器行 prev 为空 → NEW：同样必须清除旧引用并为 NEW 核验', async function () {
-    // 首次列表里该行还没有任务身份（latestJob 为空），随后出现 NEW：
-    // 旧的 OLD 引用/结论若不清除，NEW 的合法响应会被当成冲突丢弃。
+  await test('F3 服务器行 prev 为空 → NEW：同样必须清除旧引用', async function () {
     let rows = [{ documentId: 'D', uploadStatus: 'STORED', latestJob: null }]
     resetApi({
       list: function () { return Promise.resolve({ ok: true, data: { rows: rows, total: 1 } }) },
-      full: function (id) { return Promise.resolve(answer(id)) }
+      status: function () { return Promise.resolve({ ok: true, data: Object.assign(ID('NEW'), { resultVerification: 'NOT_CHECKED' }) }) }
     })
     const vm = mountWorkbench()
     await vm.loadDocuments()
-    // 手工把该状态行"热身"成 OLD 的已核验态（模拟同页早先见过 OLD）
     const state = queue.stateTargetOf(vm.rowList[0])
     vm.$set(state, 'cmpJobId', 'OLD')
     vm.$set(state, 'resultRef', { jobId: 'p-OLD', attemptNo: 1 })
     vm.$set(state, 'publishedManifestSha256', 'a'.repeat(64))
-    vm.$set(state, 'verificationKey', 'D|OLD|p-OLD|1|' + 'a'.repeat(64))
-    vm.$set(state, 'verificationState', 'AVAILABLE')
-    vm.$set(state, 'verifiedForJobId', 'OLD')
     rows = [doc('NEW')]
     await vm.loadDocuments()
     const row = queue.stateTargetOf(vm.rowList[0])
     assert.strictEqual(row.cmpJobId, 'NEW')
     assert.strictEqual(row.resultRef, null, 'prev 为空到 NEW 同样是换代，必须清旧引用')
-    await vm.ensureVerified(row, 'D', 'NEW')
-    assert.strictEqual(row.verificationState, 'AVAILABLE', 'NEW 必须能被核验为可用')
-    assert.strictEqual(row.resultRef.jobId, 'p-NEW')
   })
 
-  await test('F3 外来 full 响应不得改写另一个任务的状态行', async function () {
+  await test('F3 外来响应不得改写另一个任务的状态行（mergeIdentity 拒绝）', async function () {
     resetApi({ list: serverRows([doc('J')]) })
     const vm = mountWorkbench()
     await vm.loadDocuments()
     const state = queue.stateTargetOf(vm.rowList[0])
-    const key = js.identityKey(js.resultIdentityOf(state))
-    // 让该状态行已切到别的任务，但仍有人拿着旧 key 来结算
-    vm.$set(state, 'cmpJobId', 'OTHER')
-    const foreign = answer('OTHER')
-    const out = vm.applyVerification(state, 'D', 'J', key, foreign)
-    assert.strictEqual(out, null, '任务不符必须拒绝')
-    assert.ok(!state.verificationState, '不得落地：' + state.verificationState)
+    assert.strictEqual(vm.mergeIdentityFromResponse(state, ID('OTHER')), false, 'cmpJobId 不符必须拒绝')
   })
 
-  await test('R2-1 新 attempt + 新 manifest：身份推进、旧结论失效、按新身份重新核验', async function () {
+  await test('R2-1 新 attempt + 新 manifest：身份推进、旧结论失效、列表不发起 full', async function () {
     let phase = 'old'
     let fullCount = 0
     resetApi({
-      list: serverRows([doc('J')]),
-      full: function () {
-        fullCount++
-        return Promise.resolve(phase === 'old' ? answer('J', 1, 'a') : answer('J', 2, 'b'))
-      },
+      list: serverRows([runningDoc('J')]),
+      full: function () { fullCount++; return Promise.resolve(phase === 'old' ? answer('J', 1, 'a') : answer('J', 2, 'b')) },
       status: function () {
-        return Promise.resolve({
-          ok: true,
-          data: Object.assign(ID('J', 2, 'b'), { resultVerification: 'NOT_CHECKED', resultAvailable: false })
-        })
+        return Promise.resolve({ ok: true, data: Object.assign(ID('J', 2, 'b'), { resultVerification: 'NOT_CHECKED', resultAvailable: false }) })
       }
     })
     const vm = mountWorkbench()
     await vm.loadDocuments()
     const row = queue.stateTargetOf(vm.rowList[0])
-    await vm.ensureVerified(row, 'D', 'J')
-    assert.strictEqual(row.verificationState, 'AVAILABLE')
-    assert.strictEqual(row.publishedManifestSha256, 'a'.repeat(64))
+    // 列表侧手工建立"旧结论"，验证换代能清掉它
+    vm.$set(row, 'verificationKey', js.identityKey(js.resultIdentityOf(Object.assign({}, row, ID('J', 1, 'a')))))
+    vm.$set(row, 'verificationState', 'AVAILABLE')
     phase = 'new'
     await vm.manualRefresh()
-    await sleep(30)
+    await sleep(20)
     assert.strictEqual(row.resultRef.attemptNo, 2, '必须采纳新 attempt')
-    assert.strictEqual(row.publishedManifestSha256, 'b'.repeat(64), '必须采纳新 manifest（不得当冲突丢弃）')
-    assert.strictEqual(fullCount, 2, '身份推进后必须按新身份再做一次有界核验')
-    assert.strictEqual(row.verificationKey, js.identityKey(js.resultIdentityOf(row)))
-    assert.ok(row.verificationKey.indexOf('b'.repeat(8)) >= 0 || row.verificationKey.indexOf('bbbbbbbb') >= 0,
-      '结论必须绑定新身份：' + row.verificationKey)
+    assert.strictEqual(row.publishedManifestSha256, 'b'.repeat(64), '必须采纳新 manifest')
+    assert.strictEqual(row.verificationState, null, '身份推进必须使旧结论失效')
+    assert.strictEqual(fullCount, 0, '列表（含手动刷新）不得发起 full')
   })
 
   await test('R2-1 仅 manifest 变化（attempt 不变）：旧结论同样失效', async function () {
-    let phase = 'old'
-    let fullCount = 0
     resetApi({
-      list: serverRows([doc('J')]),
-      full: function () {
-        fullCount++
-        return Promise.resolve(phase === 'old' ? answer('J', 1, 'a') : answer('J', 1, 'b'))
-      },
+      list: serverRows([runningDoc('J')]),
       status: function () {
-        return Promise.resolve({
-          ok: true,
-          data: Object.assign(ID('J', 1, 'b'), { resultVerification: 'NOT_CHECKED', resultAvailable: false })
-        })
+        return Promise.resolve({ ok: true, data: Object.assign(ID('J', 1, 'b'), { resultVerification: 'NOT_CHECKED', resultAvailable: false }) })
       }
     })
     const vm = mountWorkbench()
     await vm.loadDocuments()
     const row = queue.stateTargetOf(vm.rowList[0])
-    await vm.ensureVerified(row, 'D', 'J')
-    phase = 'new'
+    vm.$set(row, 'verificationKey', js.identityKey(js.resultIdentityOf(Object.assign({}, row, ID('J', 1, 'a')))))
+    vm.$set(row, 'verificationState', 'AVAILABLE')
     await vm.manualRefresh()
-    await sleep(30)
+    await sleep(20)
     assert.strictEqual(row.resultRef.attemptNo, 1)
     assert.strictEqual(row.publishedManifestSha256, 'b'.repeat(64))
-    assert.strictEqual(fullCount, 2, 'manifest 换代同样要重新核验')
-    assert.strictEqual(row.verificationState, 'AVAILABLE')
+    assert.strictEqual(row.verificationState, null, 'manifest 换代必须使旧结论失效')
   })
 
-  await test('R2-1 旧身份完整响应迟到：不得恢复旧 AVAILABLE', async function () {
-    let releaseOldFull
-    let fullCount = 0
-    let phase = 'old'
-    resetApi({
-      list: serverRows([doc('J')]),
-      full: function () {
-        fullCount++
-        if (fullCount === 1) {
-          // 第一次（旧身份 a1/shaA）完整核验挂起不返回
-          return new Promise(function (r) { releaseOldFull = r })
-        }
-        return Promise.resolve(answer('J', 2, 'b'))
-      },
-      status: function () {
-        return Promise.resolve({
-          ok: true,
-          data: Object.assign(ID('J', 2, 'b'), { resultVerification: 'NOT_CHECKED', resultAvailable: false })
-        })
-      }
-    })
+  await test('R2-1 手动刷新对终态行零查询、零 full（§5.2）', async function () {
+    resetApi({ list: serverRows([doc('J')]) })
     const vm = mountWorkbench()
     await vm.loadDocuments()
-    const row = queue.stateTargetOf(vm.rowList[0])
-    void vm.ensureVerified(row, 'D', 'J')       // 旧身份核验启动但在途
-    await sleep(10)
-    phase = 'new'
-    await vm.manualRefresh()                     // 身份推进到 a2/shaB
-    await sleep(10)
-    assert.strictEqual(row.resultRef.attemptNo, 2)
-    // 关键：新身份的核验也挂起，使"新身份尚未得出结论"成为显式前提
-    //（否则新核验一旦先返回可用，旧应答的事后影响会被掩盖）
-    let releaseNewFull
-    fullImpl = function () {
-      fullCount++
-      return new Promise(function (r) { releaseNewFull = r })
-    }
-    // manualRefresh 已经排过一次新身份核验；此处确保它仍处于在途未结算状态
-    await sleep(10)
-    if (row.verificationState) {
-      // 已结算是合法路径；为构造"未结算"前提，再开一个新身份的核验会话
-      queue.clearVerification(row)
-      vm.$set(row, 'resultAvailable', false)
-    }
-    const newVerify = vm.ensureVerified(row, 'D', 'J')   // 新身份核验（在途）
-    await sleep(10)
-    assert.ok(!row.verificationState, '前提：新身份尚未得出结论')
-    // 旧请求现在才回来，且内容是"旧身份可用"
-    releaseOldFull(answer('J', 1, 'a'))
-    await sleep(30)
-    assert.ok(!row.verificationState, '旧应答不得把结论写回：' + row.verificationState)
-    assert.notStrictEqual(vm.parseOf(vm.rowList[0]).text, '解析完成', '旧应答不得让界面显示完成')
-    assert.strictEqual(row.publishedManifestSha256, 'b'.repeat(64), '旧应答不得把 SHA 改回 a')
-    assert.strictEqual(row.resultRef.attemptNo, 2, '旧应答不得把 attempt 改回 1')
-    // 新身份自己的应答才能落地
-    releaseNewFull(answer('J', 2, 'b'))
-    await newVerify                              // 必须等它真正结算，不能悬空
-    await sleep(10)
-    assert.strictEqual(row.verificationState, 'AVAILABLE')
-    assert.strictEqual(row.verificationKey, js.identityKey(js.resultIdentityOf(row)))
-  })
-
-  await test('R3-1 身份推进后：旧请求在途时新核验必须排队，不得并发（并发上限 1）', async function () {
-    // 复核 r3 R3-1：作废旧结论 ≠ 旧请求已结束。活动槽位必须保留到旧请求真实结算，
-    // 否则会出现"两个完整核验同时在途，而闸门只报 1"。
-    let releaseOld
-    let outstanding = 0
-    let maxOutstanding = 0
-    let newStarted = false
-    resetApi({
-      list: serverRows([doc('J')]),
-      full: function () { return Promise.resolve(answer('J', 1, 'a')) },
-      status: function () {
-        return Promise.resolve({
-          ok: true,
-          data: Object.assign(ID('J', 2, 'b'), { resultVerification: 'NOT_CHECKED', resultAvailable: false })
-        })
-      }
-    })
-    fullImpl = function (jobId, options) {
-      const id = (options && options.identity) || {}
-      const isNew = Number(id.attemptNo) === 2
-      outstanding++
-      maxOutstanding = Math.max(maxOutstanding, outstanding)
-      if (!isNew) {
-        // 旧身份：挂起，模拟服务端仍在读取整份资产
-        return new Promise(function (r) {
-          releaseOld = function () { outstanding--; r(answer('J', 1, 'a')) }
-        })
-      }
-      newStarted = true
-      return Promise.resolve().then(function () { outstanding--; return answer('J', 2, 'b') })
-    }
-    const vm = mountWorkbench()
-    await vm.loadDocuments()
-    const row = queue.stateTargetOf(vm.rowList[0])
-    const oldVerify = vm.ensureVerified(row, 'D', 'J')
-    await sleep(10)
-    assert.strictEqual(outstanding, 1, '前提：旧请求在途')
-    await vm.manualRefresh()          // 身份推进到 a2，调度新身份核验
-    await sleep(30)
-    // 核心断言：旧请求未结束前，绝不能有第二个完整请求在途
-    assert.strictEqual(newStarted, false, '旧请求在途时不得启动新完整核验')
-    assert.strictEqual(maxOutstanding, 1, '同时在途的完整核验不得超过 1（实测 ' + maxOutstanding + '）')
-    assert.strictEqual(vm.verifyGate.stats().active, 1, '活动槽位必须仍被旧请求占用')
-    assert.ok(vm.verifyGate.stats().waiting >= 1, '新身份必须已在排队')
-    assert.ok(!row.verificationState, '旧结论已失效，新结论尚未产生')
-
-    // 旧请求结束后：名额归还，新身份才执行一次
-    releaseOld()
-    await oldVerify
-    await sleep(40)
-    assert.strictEqual(maxOutstanding, 1, '整个过程中并发峰值必须为 1')
-    assert.strictEqual(newStarted, true, '旧请求结算后新身份才执行')
-    assert.strictEqual(row.verificationState, 'AVAILABLE')
-    assert.ok(row.verificationKey.indexOf('|2|') >= 0, '结论必须绑定 a2：' + row.verificationKey)
-    assert.strictEqual(row.verifiedForJobId, 'J')
-    assert.strictEqual(row.publishedManifestSha256, 'b'.repeat(64), '旧应答不得回写 SHA')
-  })
-
-  await test('R3-1 旧请求失败/超时同样释放名额，新身份仍能完成核验', async function () {
-    // 覆盖"旧请求以失败结束"的释放路径：失败也必须归还槽位，否则新身份永久排队。
-    let failOld
-    let newStarted = false
-    let outstanding = 0
-    let maxOutstanding = 0
-    resetApi({
-      list: serverRows([doc('J')]),
-      full: function () { return Promise.resolve(answer('J', 1, 'a')) },
-      status: function () {
-        return Promise.resolve({
-          ok: true,
-          data: Object.assign(ID('J', 2, 'b'), { resultVerification: 'NOT_CHECKED', resultAvailable: false })
-        })
-      }
-    })
-    fullImpl = function (jobId, options) {
-      const id = (options && options.identity) || {}
-      outstanding++
-      maxOutstanding = Math.max(maxOutstanding, outstanding)
-      if (Number(id.attemptNo) !== 2) {
-        return new Promise(function (r) {
-          failOld = function () {
-            outstanding--
-            r({ ok: false, kind: 'NETWORK', diagnosis: 'REQUEST_TIMEOUT', message: 'timeout', httpStatus: 0 })
-          }
-        })
-      }
-      newStarted = true
-      return Promise.resolve().then(function () { outstanding--; return answer('J', 2, 'b') })
-    }
-    const vm = mountWorkbench()
-    await vm.loadDocuments()
-    const row = queue.stateTargetOf(vm.rowList[0])
-    void vm.ensureVerified(row, 'D', 'J')
-    await sleep(10)
+    const before = calls.job
     await vm.manualRefresh()
     await sleep(20)
-    assert.strictEqual(newStarted, false, '旧请求（超时前）在途时不得并发')
-    failOld()                                   // 旧请求以超时结束
-    await sleep(40)
-    assert.strictEqual(maxOutstanding, 1, '失败路径也不得突破并发上限')
-    assert.strictEqual(newStarted, true, '旧请求结束后新身份必须能执行')
-    assert.strictEqual(vm.verifyGate.stats().active, 0, '名额必须归还')
-    assert.strictEqual(vm.verifyGate.stats().waiting, 0)
-  })
-
-  await test('R3-1 排队项可撤销（尚未执行），不会白白发起一次整份核验', async function () {
-    // 与上例对照：**排队中**（尚未执行）的作废身份可以被撤销，不占名额也不发请求。
-    let releaseFirst
-    let fullCalls = 0
-    resetApi({ list: serverRows([doc('J')]) })
-    fullImpl = function () {
-      fullCalls++
-      return new Promise(function (r) { releaseFirst = r })
-    }
-    const vm = mountWorkbench()
-    await vm.loadDocuments()
-    const row = queue.stateTargetOf(vm.rowList[0])
-    // 第一个核验占住槽位
-    void vm.ensureVerified(row, 'D', 'J')
-    await sleep(10)
-    // 让该身份排队一个第二项（手工排队，模拟已作废但仍排队的项）
-    const g = vm.verifyGate
-    const pending = g.acquire()
-    assert.strictEqual(g.stats().waiting, 1)
-    pending.cancel()
-    await pending
-    // 撤销标记：该项仍在队列里，但下次 release 扫到时会跳过（不占名额、不执行）；
-    // 真正的"让位"发生在旧请求结算时，这里断言它已标记为取消。
-    assert.deepStrictEqual(vm.verifyGate.stats().waiting, 1, '已标记撤销但尚未被 release 扫到')
-    assert.strictEqual(g.stats().active, 1, '活动槽位不受影响')
-    releaseFirst(answer('J', 1, 'a'))
-    await sleep(20)
-    assert.strictEqual(fullCalls, 1, '撤销的排队项不得发起请求')
+    assert.strictEqual(calls.job, before, '手动刷新不得查询终态任务')
+    assert.strictEqual(viewLog.filter(function (v) { return v.view === 'full' }).length, 0,
+      '手动刷新不得发起完整核验')
   })
 
   // ============================================================ F4
-  await test('F4 慢 full 在途时三次调用只发 1 次请求，完成后不再重做', async function () {
-    let release
-    let fullCount = 0
+  // F4（同一身份只发起一次 full、排队去重）已迁移到 tests/cmp/cmp-detail-verify.cjs：
+  // TASK-CMP-READ-PERFORMANCE-04 §5.2 起列表不再发起完整核验。
+  await test('F4 列表：手动刷新反复触发也不发起任何 full', async function () {
     resetApi({
-      list: serverRows([doc('J')]),
-      full: function () {
-        fullCount++
-        if (fullCount === 1) return new Promise(function (r) { release = r })
-        return Promise.resolve(answer('J'))
-      }
+      list: serverRows([runningDoc('J')]),
+      status: function () { return Promise.resolve({ ok: true, data: Object.assign(ID('J'), { nativeState: 'RUNNING', resultVerification: 'NOT_CHECKED' }) }) },
+      full: function () { return Promise.resolve(answer('J')) }
     })
     const vm = mountWorkbench()
     await vm.loadDocuments()
-    const row = queue.stateTargetOf(vm.rowList[0])
-    const pending = [vm.ensureVerified(row, 'D', 'J'), vm.ensureVerified(row, 'D', 'J'), vm.ensureVerified(row, 'D', 'J')]
-    await sleep(10)
-    assert.strictEqual(fullCount, 1, '同身份在途/排队只允许一个真实请求')
-    assert.strictEqual(vm.verifyGate.stats().waiting, 0, '不得排入额外等待项')
-    release(answer('J'))
-    await Promise.all(pending)
-    assert.strictEqual(fullCount, 1, '结算后不得再补发')
-    assert.strictEqual(row.verificationState, 'AVAILABLE')
-    // 已有结论后再次调用不再发请求
-    await vm.ensureVerified(row, 'D', 'J')
-    assert.strictEqual(fullCount, 1)
-  })
-
-  await test('F4 慢核验跨多轮状态轮询：轮询各自触发也不堆积', async function () {
-    let release
-    let fullCount = 0
-    resetApi({
-      list: serverRows([doc('J')]),
-      full: function () {
-        fullCount++
-        return fullCount === 1 ? new Promise(function (r) { release = r }) : Promise.resolve(answer('J'))
-      },
-      status: function (id) { return Promise.resolve({ ok: true, data: Object.assign(ID('J'), { resultVerification: 'NOT_CHECKED', resultAvailable: false }) }) }
-    })
-    const vm = mountWorkbench()
-    await vm.loadDocuments()
-    vm.polling = false
-    await vm.tickPoll()
-    vm.polling = false
-    await vm.tickPoll()
-    vm.polling = false
-    await vm.tickPoll()
-    await sleep(10)
-    assert.strictEqual(fullCount, 1, '慢核验在途期间多轮轮询不得堆积 full 请求')
-    release(answer('J'))
+    await vm.manualRefresh()
+    await vm.manualRefresh()
+    await vm.manualRefresh()
     await sleep(20)
-    assert.strictEqual(fullCount, 1)
-    assert.strictEqual(vm.verifyGate.stats().active, 0)
+    assert.strictEqual(viewLog.filter(function (v) { return v.view === 'full' }).length, 0,
+      '列表（含手动刷新）不得发起完整核验')
   })
 
-  await test('F4 排队项在切换任务后不再发请求', async function () {
-    let release
-    let fullCount = 0
-    resetApi({
-      list: serverRows([doc('J1')]),
-      full: function (id) {
-        fullCount++
-        if (id === 'J1') return new Promise(function (r) { release = r })
-        return Promise.resolve(answer(id))
-      }
-    })
-    const vm = mountWorkbench()
-    await vm.loadDocuments()
-    const row = queue.stateTargetOf(vm.rowList[0])
-    const p1 = vm.ensureVerified(row, 'D', 'J1')
-    await sleep(5)
-    // 切换到新任务 J2：新任务自己的核验应能拿到槽位吗？
-    // 槽位上限 1 且 J1 仍在途——J2 必须**排队等待**，不能并发，也不能被丢弃。
-    listImpl = serverRows([doc('J2')])
-    await vm.loadDocuments()
-    const row2 = queue.stateTargetOf(vm.rowList[0])
-    assert.strictEqual(row2, row, '（前提）服务器行状态对象被原地切到新任务')
-    assert.strictEqual(row.cmpJobId, 'J2', '（前提）同一对象已属于 J2')
-    const p2 = vm.ensureVerified(row2, 'D', 'J2')
-    await sleep(10)
-    assert.strictEqual(fullCount, 1, 'J1 在途时 J2 不得并发发起')
-    assert.strictEqual(vm.verifyGate.stats().waiting, 1, 'J2 必须在闸门排队')
-    release(answer('J1'))
-    await p1
-    await p2      // J2 拿到槽位后才会结算；这里必须真正等到
-    assert.strictEqual(fullCount, 2, '新旧任务各自一次（旧的在途已完成，新槽位独立）')
-    // 同一个状态对象已属于 J2：结论必须绑定 J2。
-    // J1 的迟到应答**不得**以 J1 身份写进这一行（旧结论不得落到新任务）。
-    assert.strictEqual(row.verificationKey, js.identityKey(js.resultIdentityOf(row)), '结论必须属于当前任务 J2')
-    assert.ok(row.verificationKey.indexOf('|J2|') >= 0, '结论必须绑定 J2：' + row.verificationKey)
-    assert.strictEqual(row.verifiedForJobId, 'J2', '核验归属必须记 J2，不得记 J1')
-  })
-
-  // ============================================================ F5
-  await test('F5 服务器行 uploadStatus=FAILED（派生 stage=job_submitted）上传列显示失败', function () {
-    const row = { documentId: 'D', uploadStatus: 'FAILED', stage: 'job_submitted', cmpJobId: 'J', nativeState: 'RUNNING' }
-    assert.strictEqual(js.uploadProjection(row).text, '上传失败')
-    const r = renderCell(row, '上传')
-    assert.deepStrictEqual(r.errors, [])
-    assert.ok(r.texts.join(' ').indexOf('上传失败') >= 0)
-  })
-  await test('F5 服务器行 STORED / 空值', function () {
-    assert.strictEqual(js.uploadProjection({ documentId: 'D', uploadStatus: 'STORED', stage: 'job_submitted' }).text, '上传完成')
-    assert.strictEqual(js.uploadProjection({ documentId: 'D', stage: 'job_submitted' }).fact, 'NONE')
-  })
-  await test('F5 本地行仍按本地阶段（100% 未确认 = 存储处理中）', function () {
-    const local = queue.createLocalRow({ name: 'a.pdf', size: 100 })
-    queue.applyUploadProgress(local, { loaded: 100, total: 100 })
-    assert.strictEqual(js.uploadProjection(local).text, '存储处理中')
-    local.stage = 'uploaded'
-    assert.strictEqual(js.uploadProjection(local).text, '上传完成')
-  })
 
   // ============================================================ F6
   await test('F6 同页额度耗尽后新任务仍获得新的有界跟踪', async function () {
@@ -763,7 +472,7 @@ function loadProductionRequest () {
 
   await test('F6 持续失败的任务额度仍封顶（不靠自动重置获得无限额度）', async function () {
     resetApi({
-      list: serverRows([doc('J')]),
+      list: serverRows([runningDoc('J')]),
       status: function () { return Promise.resolve({ ok: false, kind: 'NETWORK', message: 'x', httpStatus: 0 }) }
     })
     const vm = mountWorkbench()

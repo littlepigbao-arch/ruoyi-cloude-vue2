@@ -117,7 +117,6 @@ import {
   uploadProjection,
   resultIdentityOf, identityKey, identityOfResponse, verificationOutcome, verificationProjection
 } from '@/api/cmp/jobStatus'
-import { createGate } from '@/api/cmp/flightCoalesce'
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 // 复核 .cux2 P2-2：任务书 §6.1 要求首期上传并发上限 1
@@ -154,20 +153,12 @@ export default {
       // 轮询额度**按任务归属**（documentId|cmpJobId）：同一页面里新导入的任务
       // 不得继承无关旧任务已耗尽的次数（§5.2），旧任务也不能靠自动重置获得无限额度。
       pollAttempts: {},
-      // 核验在途登记（key → Promise）：同一身份只允许一个在途/排队核验，
-      // 避免慢核验跨多轮状态轮询被重复入队（§5.2 / §3.3）
-      verifyInFlight: {},
-      // 核验身份世代：身份推进或结论作废时 +1；旧在途应答据此丢弃（迟到不得恢复旧结论）
-      verifyEpoch: {},
 
-      // 排队中的核验（key → gate 槽位 Promise）：身份作废时据此撤销排队，立即让位
-      verifyPending: {},
       pollAttempt: 0,
       // 轮询公平性：每轮从这里开始取批（轮转），避免固定前 N 条长期占据名额
       pollRotation: 0,
       destroyed: false,
-      // 完整核验并发上限 1（§5.2）：同一时刻只对一个任务做整份结果核验
-      verifyGate: createGate(1)
+
     }
   },
   computed: {
@@ -270,10 +261,16 @@ export default {
      * 不会与自动轮询叠加成两份同任务请求。
      */
     async manualRefresh () {
+      // TASK-CMP-READ-PERFORMANCE-04 §5.2：手动刷新**只重读摘要 + 只同步非终态**。
+      // 第一批实现里它遍历所有有任务的行并可能触发完整核验——即使轮询已停止，
+      // 点"刷新"仍会批量 getParseJob/full。这里与自动轮询共用同一条判据：
+      //   - 终态行（SUCCEEDED/FAILED/CANCELLED）不再发任何任务查询；
+      //   - 只有仍在活动集合里的任务才做一次轻量状态同步；
+      //   - **永不**在这里发起完整核验（完整性属于详情页操作）。
       await this.loadDocuments()
       if (this.destroyed) return
       const actives = this.rowList.filter(function (r) {
-        return r.cmpJobId
+        return r.cmpJobId && queue.isActive(r)
       })
       for (let i = 0; i < actives.length; i++) {
         const row = queue.stateTargetOf(actives[i])
@@ -290,9 +287,7 @@ export default {
           this.$set(row, 'syncState', res.data.syncState || row.syncState)
           this.$set(row, 'lastSyncedAt', res.data.lastSyncedAt || null)
           this.$set(row, 'errorText', res.data.errorMessage || '')
-          if (res.data.nativeState === 'SUCCEEDED' && this.needsVerification(row)) {
-            this.ensureVerified(row, docId, jobId)
-          }
+          // 手动刷新同样不做完整核验（§5.2）：列表只展示任务状态。
         } else {
           this.$set(row, 'syncState', 'UNKNOWN')
           this.$set(row, 'errorText', '状态同步失败[' + ((res && (res.diagnosis || res.kind)) || 'UNKNOWN') + ']：' +
@@ -503,12 +498,12 @@ export default {
           this.$set(row, 'syncState', res.data.syncState || row.syncState)
           this.$set(row, 'lastSyncedAt', res.data.lastSyncedAt || null)
           // 轻量投影的 resultAvailable **恒为 false 且只表示未核验**：
-          // 这里绝不据此升级为"可用"，也绝不据此降级为"不可用"；核验另由 ensureVerified 做。
+          // 这里绝不据此升级为"可用"，也绝不据此降级为"不可用"；结果完整性由详情页按需核验（§5.2）。
           if (row.resultAvailableFromSummary) row.resultAvailable = false
           row.errorText = res.data.errorMessage || ''
-          if (res.data.nativeState === 'SUCCEEDED') {
-            this.ensureVerified(row, dispatchedDocumentId, dispatchedJobId)
-          }
+          // TASK-CMP-READ-PERFORMANCE-04 §5.2：列表**不再**为展示文案触发完整核验。
+          // 解析状态列的 SUCCEEDED 由 parseOf 直接显示"解析完成"（任务执行终态）；
+          // 结果完整性在详情页由用户按需触发（§5.2 / M3）。
         } else {
           // 复核 .cux2 P2-1：查询失败统一标记同步未知（保留最后已知状态）
           const label = (res && res.diagnosis) || (res && res.kind) || 'UNKNOWN'
@@ -568,36 +563,12 @@ export default {
       }
       const nextKey = identityKey(resultIdentityOf(row))
       if (prevKey && nextKey && prevKey !== nextKey) {
-        // 身份换代：旧核验结论（含"可用"）与**旧在途核验及其应答**立即失效。
-        // 清 verifyInFlight 不够（旧 Promise 仍会回调），必须用 verifyEpoch 作废其写回。
+        // 身份换代：旧核验结论（含"可用"）立即失效。
+        // 列表侧已不再发起完整核验（§5.2），故只需清结论；在途核验的作废由详情页负责。
         queue.clearVerification(row)
         this.$set(row, 'resultAvailable', false)
-        this.invalidateVerificationFor(row, nextKey, prevKey)
       }
       return true
-    },
-    /**
-     * 使某行的在途核验应答作废（身份推进时调用）。
-     * 旧请求仍在跑，但它回来时 epoch 已变，applyVerification 会整条丢弃。
-     */
-    invalidateVerificationFor (row, key, previousKey) {
-      // 作废的是**被替换掉的那个身份**（previousKey）的核验。
-      // 作废只影响"结论是否被采信"（epoch），**不影响**并发名额：
-      //   - 尚未执行的排队项 → 可以撤销（还没占用任何物理资源）；
-      //   - 已发出请求的活动槽位 → 必须等它真正结算才归还名额（§5.2 并发上限=1）。
-      const stale = previousKey || key || identityKey(resultIdentityOf(row))
-      if (stale) {
-        this.verifyEpoch[stale] = (this.verifyEpoch[stale] || 0) + 1
-        const pending = this.verifyPending[stale]
-        const inflight = this.verifyInFlight[stale]
-        // 登记继续保留到该请求真实结算（结算时会自行清理），只在"仍排队"时撤销
-        if (pending && typeof pending.cancel === 'function') {
-          pending.cancel()
-          delete this.verifyPending[stale]
-        }
-        void inflight
-      }
-      if (key) this.verifyEpoch[key] = this.verifyEpoch[key] || 0
     },
     /** 轮询额度键：按任务归属（无任务身份时按文档）。 */
     pollBudgetKey (row) {
@@ -612,125 +583,6 @@ export default {
       if (queue.shouldStopPolling(used)) return false
       this.$set(this.pollAttempts, k, used + 1)
       return true
-    },
-    /** 达到 SUCCEEDED 后仍需核验的行（未核验当前身份）。 */
-    needsVerification (row) {
-      if (!row || !row.cmpJobId) return false
-      if (row.nativeState !== 'SUCCEEDED' || row.syncState === 'UNKNOWN') return false
-      const key = identityKey(resultIdentityOf(row))
-      return !(row.verifiedForJobId === row.cmpJobId && row.verificationKey && row.verificationKey === key)
-    },
-    /**
-     * 到达 SUCCEEDED 后对**当前身份**做一次有界完整核验（§3.3）。
-     *
-     * - 只为"当前身份尚未核验"的行调度，同一身份不重复调度；
-     * - 并发上限 1（verifyGate），写回前核对行/任务身份；
-     * - 结论绑定 identityKey，换代（任务/attempt/manifest）自动失效；
-     * - 不在后台无限重做：得到一个结论即停，只有手动刷新/重新核对才再来一次。
-     */
-    ensureVerified (row, documentId, jobId) {
-      if (!row || !jobId || this.destroyed) return Promise.resolve(null)
-      const id = resultIdentityOf(Object.assign({}, row, {
-        documentId: documentId || row.documentId,
-        cmpJobId: jobId
-      }))
-      const key = identityKey(id)
-      if (!key) return Promise.resolve(null)
-      if (row.verifiedForJobId === jobId && row.verificationKey === key) {
-        return Promise.resolve(null)
-      }
-      // **入队前**按身份去重：在途/排队中的同一身份只保留一个操作。
-      // 仅靠闸门只能限制"同时执行数"，排队项仍会各自在拿到槽位后重新发请求
-      //（前一请求结算离开在途表后，后排队项已无法共享）——慢核验跨多轮状态轮询就会堆积。
-      if (this.verifyInFlight[key]) {
-        return this.verifyInFlight[key]
-      }
-      const self = this
-      const epoch = this.verifyEpoch[key] || 0
-      // 先拿闸门（可撤销）：身份在**排队期间**被作废时，该项立即让位，不再占用唯一槽位
-      // 新身份**不插队**：旧请求仍在途就老老实实排队，等它结算释放名额（并发上限 1）
-      const slot = this.verifyGate.acquire()
-      this.verifyPending[key] = slot
-      const run = slot.then(function (releaseSlot) {
-        let settled
-        try {
-          settled = Promise.resolve(self.runVerificationUnderSlot(row, documentId, jobId, key, id, epoch))
-        } catch (e) {
-          settled = Promise.resolve(null)
-        }
-        return settled.then(function (r) {
-          releaseSlot()
-          return r
-        }, function (e) {
-          releaseSlot()
-          throw e
-        })
-      })
-      // 结算即移除：不是结果缓存，只是"同身份在途/排队"的合并登记
-      const entry = run.then(function (r) {
-        if (self.verifyInFlight[key] === entry) delete self.verifyInFlight[key]
-        if (self.verifyPending[key] === slot) delete self.verifyPending[key]
-        return r
-      }, function (e) {
-        if (self.verifyInFlight[key] === entry) delete self.verifyInFlight[key]
-        if (self.verifyPending[key] === slot) delete self.verifyPending[key]
-        throw e
-      })
-      this.verifyInFlight[key] = entry
-      return entry
-    },
-    /**
-     * 取得槽位后的核验执行体。
-     * 拿到槽位时再核对一次：已销毁、身份已推进（epoch 变化）、行/任务已换代、
-     * 或该身份已得出结论 → 不发请求（作废的排队项不得白白消耗一次整份核验）。
-     */
-    runVerificationUnderSlot (row, documentId, jobId, key, id, epoch) {
-      if (this.destroyed) return null
-      if ((this.verifyEpoch[key] || 0) !== epoch) return null
-      if (!queue.isSameTaskTarget(this.rowList, row, documentId, jobId)) return null
-      if (identityKey(resultIdentityOf(row)) !== key) return null
-      if (row.verifiedForJobId === jobId && row.verificationKey === key) return null
-      const self = this
-      return cmpApi.getParseJob(jobId, { view: 'full', identity: id }).then(function (res) {
-        return self.applyVerification(row, documentId, jobId, key, res, epoch)
-      }, function (e) {
-        return self.applyVerification(row, documentId, jobId, key, {
-          ok: false, kind: 'EXCEPTION', message: e && e.message ? e.message : String(e)
-        }, epoch)
-      })
-    },
-    /** 核验结果写回（身份核对 → 结论落地 → 失效旧结论）。 */
-    applyVerification (row, documentId, jobId, initialKey, res, epoch) {
-      let key = initialKey
-      if (!row || this.destroyed) return null
-      // 身份世代核对（最后一道闸）：身份已推进/结论已作废 → 本次应答（无论成功失败）整条丢弃。
-      // 这样"旧身份的完整响应迟到"绝不会把旧 AVAILABLE 恢复回来。
-      if (typeof epoch === 'number' && (this.verifyEpoch[key] || 0) !== epoch) return null
-      if (!queue.isSameTaskTarget(this.rowList, row, documentId, jobId)) return null
-      // 行本身仍须属于派发时的任务与身份：这是"迟到旧结论不得写进新任务"的最后一道闸。
-      // （isSameTaskTarget 按显示行身份匹配；行对象可能已被原地切到新任务。）
-      if (String(row.cmpJobId || '') !== String(jobId)) return null
-      if (identityKey(resultIdentityOf(row)) !== key) return null
-      // 响应身份核对：documentId/cmpJobId 必须与请求一致；resultRef/manifest 可为"补全"，
-      // 但与已知值矛盾时整条丢弃（错任务/错结果的响应不得落地，也不能写进别的任务行）。
-      if (res && res.ok && res.data) {
-        if (!this.mergeIdentityFromResponse(row, res.data)) return null
-        const mergedKey = identityKey(resultIdentityOf(row))
-        if (mergedKey) key = mergedKey
-      }
-      const outcome = verificationOutcome(res)
-      // R7-1 基线：这些字段必须用 $set 落地，否则 Vue2 观察不到新增字段
-      this.$set(row, 'verificationKey', key)
-      this.$set(row, 'verificationState', outcome.state)
-      this.$set(row, 'verificationDetail', outcome.detail)
-      this.$set(row, 'verificationCode', outcome.code)
-      this.$set(row, 'verifiedForJobId', jobId)
-      this.$set(row, 'resultAvailable', outcome.state === 'AVAILABLE')
-      if (res && res.ok && res.data && res.data.nativeState) {
-        this.$set(row, 'nativeState', res.data.nativeState)
-        this.$set(row, 'syncState', res.data.syncState || row.syncState)
-      }
-      return outcome
     },
     /**
      * 为当前页的服务器行**预建响应式状态项**（复核 .cux3 P1-2A）。

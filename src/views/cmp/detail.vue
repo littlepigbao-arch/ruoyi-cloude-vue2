@@ -141,6 +141,13 @@
                     </el-table>
                     <div v-else-if="block.type === 'image'" class="cmp-image">
                       <img v-if="assetUrl(block.assetId)" :src="assetUrl(block.assetId)" alt="解析图片" />
+                      <!-- R1-5 [P2]：消费队列状态——失败/超时/身份不匹配如实呈现，不再伪装"加载中" -->
+                      <div v-else-if="assetStateOf(block.assetId).state !== 'QUEUED' && assetStateOf(block.assetId).state !== 'LOADING'"
+                           class="cmp-asset-error">
+                        <span>{{ assetStateText(block.assetId) }}</span>
+                        <el-button v-if="assetStateOf(block.assetId).state === 'TIMEOUT' || assetStateOf(block.assetId).state === 'READ_FAILED' || assetStateOf(block.assetId).state === 'NOT_FOUND'"
+                                   type="text" size="mini" @click="retryAsset(block.assetId)">重试</el-button>
+                      </div>
                       <span v-else class="cmp-muted">图片加载中…</span>
                     </div>
                   </div>
@@ -181,6 +188,7 @@
              概览/历史/预览身份全部随上下文失效，旧结论不落新身份（§5.2） -->
         <requirement-panel
           :key="panelKey"
+          :asset-queue="assetQueue"
           :document-id="documentId"
           :section-tree="sectionTree"
           :structure-identity="resultIdentity"
@@ -202,6 +210,7 @@ import {
   resultIdentityOf, identityKey, verificationOutcome, verificationProjection, sameVerificationIdentity
 } from '@/api/cmp/jobStatus'
 import { createGate } from '@/api/cmp/flightCoalesce'
+import { createAssetQueue, createCmpLoader, ASSET_KIND } from '@/api/cmp/assetQueue'
 import { createIdempotencyKeySession } from '@/api/cmp/payload'
 import { appendPageFragment } from '@/api/cmp/range'
 import { identityFromStructure } from '@/api/cmp/requirements'
@@ -239,6 +248,15 @@ export default {
       currentSectionId: null,
       // 浏览结构时的结果身份（契约 §4：预览/保存原样带回，缺失则由服务端拒绝）
       resultIdentity: null,
+      // TASK-CMP-READ-PERFORMANCE-04 §6.2：**页面级共享资产队列**。
+      // 详情、条目面板、穿梭弹窗共用这一个实例 → 三类资产合计实际在途 ≤ 2。
+      assetQueue: null,
+      // RP15 P1：sectionId -> 该章节发出的资产请求句柄（切章撤销排队项用）
+      sectionAssetHandles: {},
+      assetStates: {},
+      // R1-3 [P1]：页面销毁与资产上下文世代——写回前核对，过期响应不得创建 blob
+      destroyed: false,
+      assetEpoch: 0,
       // 原件回查
       sourceUrl: '',
       sourcePage: 0,
@@ -372,9 +390,25 @@ export default {
   watch: {
     resultAvailableNow(available) {
       if (available && !this.structure) this.loadStructure()
+    },
+    // RP15：选章节才加载该章节图片（按需）；未选章节时不发任何资产请求。
+    // 切章时要**先撤销旧章节尚未发出的排队项**：否则它们会在槽位释放时抢在
+    // 当前章节的图片之前发出（复核 .crp11 P1）。
+    currentSectionId(now, before) {
+      this.revokeSectionAssets(before)
+      this.ensureSectionImages()
     }
   },
   created() {
+    // 共享资产队列：loader 只在**取得槽位后**才发起请求，排队项不启动网络超时
+    this.assetQueue = createAssetQueue({
+      limit: 2,
+      timeoutMs: 120000,
+      loader: createCmpLoader(cmpApi, 120000)
+    })
+    this.unsubscribeAssetQueue = this.assetQueue.subscribe((s) => {
+      this.assetQueueStats = s
+    })
     this.idemSession = createIdempotencyKeySession()
     this.pollController = createPollingController({
       fetchJob: (id) => this.fetchJobById(id),
@@ -397,6 +431,13 @@ export default {
     }
     if (this.pollController) this.pollController.destroy()
     this.verifyToken += 1
+    // 撤销尚未发出的资产请求；已发出的保持名额直到真实结算
+    if (this.assetQueue) this.assetQueue.invalidatePending()
+    if (this.unsubscribeAssetQueue) this.unsubscribeAssetQueue()
+    // R1-3 [P1]：销毁必须在**已发出请求的回调写回之前**生效——
+    // epoch/destroyed 双核对让旧响应不能创建 blob。
+    this.destroyed = true
+    this.assetEpoch += 1
     this.revokeObjectUrls()
   },
   methods: {
@@ -606,7 +647,24 @@ export default {
           this.structure = res.data.structure || null
           this.documentWarnings = (res.data && res.data.warnings) || []
           // 契约 §4：捕获浏览结构时的结果身份，预览/保存由 RequirementPanel 原样带回
+          const prevIdentity = this.resultIdentity
           this.resultIdentity = identityFromStructure(res.data)
+          // R2-2 [P1]：身份变化时清理旧版本 assetUrls/assetStates——否则同 assetId
+          // 的旧 URL 留下，ensureAsset 因"已有 URL"不发新请求，新版本图片无法加载。
+          // 同身份重复加载不清空（避免无意义地清掉正确图片）。
+          if (!prevIdentity || !sameVerificationIdentity(prevIdentity, this.resultIdentity)) {
+            Object.keys(this.assetUrls).forEach((k) => {
+              if (typeof URL !== 'undefined' && this.assetUrls[k]) URL.revokeObjectURL(this.assetUrls[k])
+            })
+            this.assetUrls = {}
+            this.assetStates = {}
+            // R2-2 [P1]：清掉旧 URL 后**重新拉取当前章节图片**——否则 ensureAsset 因
+            // "已有 URL"的缓存判断跳过，旧 blob:PRIOR-RESULT 会一直显示（复核反例）。
+            this.ensureSectionImages()
+          }
+          // R1-3 [P1]：结果身份推进 = 资产上下文换代——撤销排队项并使旧写回失效
+          this.assetEpoch += 1
+          this.assetQueue.invalidatePending()
           this.ensureSectionImages()
         } else {
           // 诊断标签区分"超时/连接不可达/上游 5xx"，不把网络问题写成解析失败
@@ -653,18 +711,89 @@ export default {
     assetUrl(assetId) {
       return this.assetUrls[assetId] || ''
     },
+    /** R1-5 [P2]：读取队列状态（默认排队中）。 */
+    assetStateOf(assetId) {
+      return this.assetStates[assetId] || { state: 'QUEUED', detail: '' }
+    },
+    assetStateText(assetId) {
+      const st = this.assetStateOf(assetId)
+      const text = { QUEUED: '排队中', LOADING: '加载中', TIMEOUT: '加载超时', NOT_FOUND: '对象不可定位', READ_FAILED: '读取失败', IDENTITY_MISMATCH: '身份不匹配', CANCELLED: '已取消' }[st.state] || st.state
+      return st.detail ? text + '：' + st.detail : text
+    },
+    /** 只读重试入口：清除 URL/状态后重新入队，不自动循环。 */
+    retryAsset(assetId) {
+      if (this.assetUrls[assetId]) {
+        if (typeof URL !== 'undefined') URL.revokeObjectURL(this.assetUrls[assetId])
+        this.$set(this.assetUrls, assetId, '')
+      }
+      this.$delete(this.assetStates, assetId)
+      this.ensureAsset(assetId)
+    },
+    /**
+     * RP15 P1：撤销某个章节专用的、尚未发出的资产排队项。
+     * 已发出的请求保留槽位直到真实结算；其他消费者（条目面板/穿梭框）的排队项不动。
+     */
+    revokeSectionAssets(sectionId) {
+      if (!sectionId || !this.assetQueue || !this.sectionAssetHandles) return 0
+      var handles = this.sectionAssetHandles[sectionId] || []
+      var n = this.assetQueue.revokePending(handles)
+      delete this.sectionAssetHandles[sectionId]
+      return n
+    },
     ensureAsset(assetId) {
       if (!assetId || this.assetUrls[assetId]) return
-      this.$set(this.assetUrls, assetId, '')
-      cmpApi.getAsset(this.documentId, assetId).then((res) => {
-        if (res.ok && res.data) {
-          const url = URL.createObjectURL(res.data)
-          this.$set(this.assetUrls, assetId, url)
+      // R1-3 [P1]：正式结果有可信 identity 时**必须**按完整身份读取、去重和缓存，
+      // 不再退化为仅 documentId+assetId（否则同文档换版会命中旧图片）。
+      const id = this.resultIdentity || null
+      const kind = id ? ASSET_KIND.RESULT_IDENTITY : ASSET_KIND.PLAIN
+      const params = { documentId: this.documentId, assetId: assetId }
+      const req = this.assetQueue.request(kind, params, id)
+      // RP15 P1：按当前章节登记句柄，切章时只撤销本章节的排队项
+      if (this.currentSectionId) {
+        if (!this.sectionAssetHandles) this.$set(this, 'sectionAssetHandles', {})
+        var bucket = this.sectionAssetHandles[this.currentSectionId]
+        if (!bucket) { bucket = []; this.$set(this.sectionAssetHandles, this.currentSectionId, bucket) }
+        bucket.push(req)
+      }
+      const epoch = this.assetEpoch
+      const capturedIdentity = id ? JSON.parse(JSON.stringify(id)) : null
+      this.$set(this.assetStates, assetId, req.state())
+      // RP15 P1（.crp13）：**本次订阅**是否已退出（切章撤销了它自己的需求）。
+      // 消费者仍可能在物理请求里被复用（切回原章节时同键共享），所以句柄的 cancel 标记
+      // 才是"本次订阅是否还有效"的判据——只看页面/身份/代次不足以排除已退出的订阅。
+      const consumerExited = function () {
+        return !!(req.consumer && req.consumer.cancelled)
+      }
+      req.promise.then((blob) => {
+        // R1-3：写回前核对——销毁/换代后过期响应不得创建 blob、不得写入 assetUrls
+        if (this.destroyed) return
+        if (this.assetEpoch !== epoch) return
+        // 已退出的订阅不得写回、不得创建 blob（否则切回会重复创建 URL、清理漏释放）
+        if (consumerExited()) return
+        if (this.resultIdentity !== null && capturedIdentity !== null
+            && !sameVerificationIdentity(capturedIdentity, this.resultIdentity)) return
+        if (blob && typeof URL !== 'undefined') {
+          // 同一 assetId 已有 URL 时先释放旧的，避免两个 URL 只清一个
+          const prev = this.assetUrls[assetId]
+          if (prev && typeof URL !== 'undefined') URL.revokeObjectURL(prev)
+          this.$set(this.assetUrls, assetId, URL.createObjectURL(blob))
+          this.$set(this.assetStates, assetId, req.state())
         }
+      }).catch(() => {
+        if (this.destroyed || this.assetEpoch !== epoch) return
+        if (consumerExited()) return
+        this.$set(this.assetStates, assetId, req.state())
       })
     },
+    /**
+     * RP15：**只**拉取当前章节的图片（按需加载）。
+     *
+     * 原实现遍历全文 blocks，在结构加载完成时就把所有章节的图片全部取回，
+     * 用户未点开任何章节也会产生资产请求（与"按需图片"要求不符）。
+     * 现在只取 currentSection 的图片；切换章节时由 watch(currentSectionId) 触发。
+     */
     ensureSectionImages() {
-      for (const b of this.blocks) {
+      for (const b of this.currentBlocks) {
         if (b.type === 'image' && b.assetId) this.ensureAsset(b.assetId)
       }
     },

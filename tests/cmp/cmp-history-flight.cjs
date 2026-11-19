@@ -70,6 +70,7 @@ function loadPanelOptions () {
     if (spec === './ValueItemsView') return {}
     if (spec === './ContentTransferDialog') return {}
     if (spec === '@/api/cmp/sectionProjection') return require(path.resolve(ROOT, 'src/api/cmp/sectionProjection'))
+    if (spec === '@/api/cmp/assetQueue') return require(path.resolve(ROOT, 'src/api/cmp/assetQueue'))
     if (spec === '@/api/cmp/contentUsage') return require(path.resolve(ROOT, 'src/api/cmp/contentUsage'))
     if (spec === '@/api/cmp/errors') return require(path.resolve(ROOT, 'src/api/cmp/errors'))
     if (spec === '@/api/cmp/jobStatus') return require(path.resolve(ROOT, 'src/api/cmp/jobStatus'))
@@ -91,6 +92,9 @@ function makeInstance (over) {
   inst.$emit = function () {}
   inst.$nextTick = function (fn) { fn() }
   inst.$refs = {}
+  // TASK-CMP-READ-PERFORMANCE-04 §6.2：资产读取已走共享队列，夹具必须执行真实的 created
+  // 装配（否则 this.queue 不存在，历史图片不会发出请求）。
+  if (typeof opts.created === 'function') opts.created.call(inst)
   return inst
 }
 
@@ -196,9 +200,12 @@ async function test (name, fn) {
       })
     }
     await inst.showHistoryVersion({ valueId: 'V1', versionNo: 1 })
+    // §6.2：资产经共享队列异步结算，须等待队列落地（不是同一 tick 同步完成）
+    await flush()
     assert.strictEqual(inst.historyView.valueId, 'V1')
     assert.strictEqual(inst.historyAssetUrls.IM1, 'blob:VERSION-1')
     await inst.showHistoryVersion({ valueId: 'V2', versionNo: 2 })
+    await flush()
     assert.strictEqual(inst.historyView.valueId, 'V2')
     assert.strictEqual(inst.historyAssetUrls.IM1, 'blob:VERSION-2')
     // 新视图替换前旧 URL 必须释放（无泄漏）

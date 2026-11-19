@@ -72,8 +72,15 @@ const DETAIL = fs.readFileSync(
   // ---------------- P2-3：预览图按身份取 + 来源回查事件
 
   await test('P2-3 preview images use identity-bound asset API', async () => {
-    assert.ok(/getResultAsset\(/.test(PANEL),
-      '预览图片必须按预览身份读取，不得用最新资产')
+    // TASK-CMP-READ-PERFORMANCE-04 §6.2：资产读取改为经**共享队列**发起，
+    // 因此"必须用 getResultAsset 且带身份"的保护改为检查装配点：
+    //   1) 面板的 loader 由 createCmpLoader 构造（其中 getResultAsset 按身份调用）；
+    //   2) 预览/弹窗取图都必须以 ASSET_KIND.RESULT_IDENTITY 入队（键含完整身份）。
+    // 行为验证见 cmp-asset-wiring.cjs「三条路径各自携带正确的身份参数」。
+    assert.ok(/createCmpLoader\(cmpApi/.test(PANEL),
+      '面板必须以生产 request 的 loader 构造共享队列')
+    assert.ok(/ASSET_KIND\.RESULT_IDENTITY/.test(PANEL),
+      '预览图片必须按结果身份入队，不得用最新资产')
     assert.ok(!/cmpApi\.getAsset\(this\.documentId, assetId\)/.test(PANEL),
       '不得残留按最新资产读取预览图的旧路径')
   })

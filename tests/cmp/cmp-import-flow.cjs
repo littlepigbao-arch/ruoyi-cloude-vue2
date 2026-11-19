@@ -285,8 +285,10 @@ function resetApi (over) {
     await vm.loadDocuments()
     const row = vm.rowList[0]
     assert.strictEqual(row.cmpJobId, 'J1')
-    assert.strictEqual(vm.parseOf(row).text, '解析已结束，结果待核验',
-      'summary verified=false 不得显示为完成')
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：**本批有意改变**——列表"解析完成"只表示任务终态；
+    // 原 P1-3A 的实质（摘要不得带来核验结论）保留。
+    assert.strictEqual(vm.parseOf(row).text, '解析完成')
+    assert.strictEqual(row.verificationState || null, null, '摘要不得产生核验结论')
   })
 
   // ============ 轮询
@@ -324,38 +326,34 @@ function resetApi (over) {
 
 
   // ================= .cux2 P1-3A：不得等待后端不存在的 verified 字段
-  await test('P1-3A job query SUCCEEDED+resultAvailable shows completed (no verified field)', async function () {
-    // 本批（TASK-CMP-STATUS-QUERY-03 §3.3）语义更新：
-    // 轮询走**轻量** view=status，其 resultAvailable 恒 false（=未核验），不得升级；
-    // 与旧用例等价的"解析完成"只能来自对**当前身份**的完整核验结论（AVAILABLE）。
+  await test('P1-3A 列表对终态任务零查询，也不产生核验结论', async function () {
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：**本批有意改变**。
+    // 旧断言要求列表对 SUCCEEDED 触发一次 full 才显示"完成"；本批取消该行为：
+    //   - "解析完成"只表示任务执行终态（来自数据库摘要）；
+    //   - 列表**不**发起 getParseJob、**不**发起 full、**不**设置核验结论。
     resetApi({
       list: function () { return Promise.resolve({ ok: true, data: { rows: [{ documentId: 'D1', latestJob: { cmpJobId: 'J1', nativeState: 'SUCCEEDED' } }], total: 1 } }) },
-      job: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J1', nativeState: 'SUCCEEDED', resultVerification: 'NOT_CHECKED', resultAvailable: false } }) }
+      job: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J1', nativeState: 'SUCCEEDED' } }) }
     })
     const vm = makeVm()
     await vm.loadDocuments()
     vm.stopPolling(); while (vm.polling) { await tick(5) }
+    const before = calls.job
     vm.pollAttempt = 0
+    vm.polling = false
     await vm.tickPoll()
-    await settle(vm)
+    await tick(30)
+    assert.strictEqual(calls.job, before, '终态任务不得触发任何任务查询')
+    assert.strictEqual(viewLog.filter(function (v) { return v.view === 'full' }).length, 0,
+      '列表不得发起完整核验（full）')
     const row = vm.rowList[0]
-    assert.strictEqual(vm.parseOf(row).text, '解析已结束，结果待核验',
-      '轻量状态未核验：不得显示完成，也不得显示失败')
-    // 完整核验结论为可用 → 解析完成。
-    // 注意：真实行为是"一次结论后不再自动重做"（§3.3），因此这里模拟用户触发
-    // 的**重新核对**（列表手动刷新语义）：清掉本身份结论后再次轮询调度核验。
-    setVerify(function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J1', nativeState: 'SUCCEEDED', resultVerification: 'CHECKED', resultAvailable: true } }) })
-    const target = queue.stateTargetOf(vm.rowList[0])
-    queue.clearVerification(target)
-    target.resultAvailable = false
-    await vm.tickPoll()
-    await settle(vm)
-    assert.strictEqual(vm.parseOf(vm.rowList[0]).text, '解析完成',
-      '完整核验通过后必须显示完成（旧 P1-3A 的本意不变：不依赖不存在的 verified 字段）')
+    assert.strictEqual(vm.parseOf(row).text, '解析完成', '任务终态显示为解析完成')
+    assert.strictEqual(row.verificationState || null, null, '列表不得产生核验结论')
+    assert.notStrictEqual(row.resultAvailable, true, '列表不得宣称结果可用')
     vm.stopPolling()
   })
 
-  await test('P1-3A SUCCEEDED without resultAvailable is pending verification', async function () {
+  await test('P1-3A SUCCEEDED 显示任务终态，但不得产生结果可用性结论', async function () {
     resetApi()
     const vm = makeVm()
     vm.onFileChange({ raw: file('a.pdf') })
@@ -363,17 +361,23 @@ function resetApi (over) {
     const row = vm.localRows[0]
     row.nativeState = 'SUCCEEDED'
     row.resultAvailable = false
-    assert.strictEqual(vm.parseOf(row).text, '解析已结束，结果待核验')
+    assert.strictEqual(vm.parseOf(row).text, '解析完成')
+    assert.strictEqual(row.resultAvailable, false, '列表不得把任务终态当成结果可用')
   })
 
   await test('P1-3A list summary is NOT treated as verified completion', async function () {
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：列表摘要仍不得带来核验结论；
+    // 但"解析完成"现在只表示任务终态，所以断言改为"摘要不改写 resultAvailable"。
     resetApi({ list: function () {
       return Promise.resolve({ ok: true, data: { rows: [{ documentId: 'D1', latestJob: { cmpJobId: 'J1', nativeState: 'SUCCEEDED', resultAvailable: true } }], total: 1 } })
     } })
     const vm = makeVm()
     await vm.loadDocuments()
-    assert.strictEqual(vm.parseOf(vm.rowList[0]).text, '解析已结束，结果待核验',
-      '列表摘要未经核验，即使 resultAvailable=true 也不得显示完成')
+    const row = vm.rowList[0]
+    // §5.2：文案改为任务终态；摘要仍不得升级成"结果可用"或核验结论。
+    assert.strictEqual(vm.parseOf(row).text, '解析完成')
+    assert.strictEqual(row.verificationState || null, null, '摘要不得升级为已核验')
+    assert.notStrictEqual(row.resultAvailable, true, '摘要不得宣称结果可用')
   })
 
   // ================= .cux2 P1-3B：纯服务器行轮询写回不丢失
@@ -597,9 +601,12 @@ function resetApi (over) {
 
   // ================= 复核 .cux5 R5-1 连带：纯服务器行轮询必须能落地
   await test('R5-1 server-only row poll result actually lands (state identity stable)', async function () {
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：终态不再轮询，因此把本用例的**非终态**夹具下验证
+    // "轮询结果必须落到 stateTable 同一对象"这一原意图（原实现每次计算产生新对象→
+    // isSameTaskTarget 恒 false→结果全丢）。
     resetApi({
-      list: function () { return Promise.resolve({ ok: true, data: { rows: [{ documentId: 'DOC9', latestJob: { cmpJobId: 'J9', nativeState: 'SUCCEEDED' } }], total: 1 } }) },
-      job: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J9', nativeState: 'SUCCEEDED', resultVerification: 'CHECKED', resultAvailable: true } }) }
+      list: function () { return Promise.resolve({ ok: true, data: { rows: [{ documentId: 'DOC9', latestJob: { cmpJobId: 'J9', nativeState: 'QUEUED' } }], total: 1 } }) },
+      job: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J9', nativeState: 'RUNNING', syncState: 'SYNCED' } }) }
     })
     const vm = makeVm()
     await vm.loadDocuments()
@@ -609,18 +616,21 @@ function resetApi (over) {
     await vm.tickPoll()
     await settle(vm)
     const row = vm.rowList[0]
-    assert.strictEqual(row.resultAvailable, true,
-      '纯服务器行的轮询结果必须落到 stateTable 同一对象（原实现每次计算产生新对象→isSameTaskTarget 恒 false→结果全丢）')
-    assert.strictEqual(vm.parseOf(row).text, '解析完成')
+    assert.strictEqual(row.nativeState, 'RUNNING',
+      '纯服务器行的轮询结果必须落到 stateTable 同一对象（原实现每次计算产生新对象→结果全丢）')
+    assert.strictEqual(vm.parseOf(row).text, '解析中')
     vm.stopPolling()
   })
 
 
   // ================= 复核 .cux7 R7-1：核验标记必须绑定任务身份
-  await test('R7-1 OLD verified -> NEW SUCCEEDED must still be verified once', async function () {
+  await test('R7-1 列表换代：NEW 获得独立查询（不继承 OLD 的任何结论）', async function () {
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：列表不再做核验，因此本条只验证**列表职责内**的
+    // 换代语义——OLD 的结论不得留在 NEW 上，且 NEW（非终态）获得自己的查询。
+    // "核验标记绑定 cmpJobId" 的完整行为改由 cmp-detail-verify.cjs 在详情页真实方法上验证。
     resetApi({
-      list: function () { return Promise.resolve({ ok: true, data: { rows: [{ documentId: 'D1', latestJob: { cmpJobId: 'OLD', nativeState: 'SUCCEEDED' } }], total: 1 } }) },
-      job: function (jobId) { return Promise.resolve({ ok: true, data: { cmpJobId: jobId, nativeState: 'SUCCEEDED', resultVerification: 'CHECKED', resultAvailable: true } }) }
+      list: function () { return Promise.resolve({ ok: true, data: { rows: [{ documentId: 'D1', latestJob: { cmpJobId: 'OLD', nativeState: 'QUEUED' } }], total: 1 } }) },
+      job: function (jobId) { return Promise.resolve({ ok: true, data: { cmpJobId: jobId, nativeState: 'RUNNING', syncState: 'SYNCED' } }) }
     })
     const vm = makeVm()
     await vm.loadDocuments()
@@ -628,24 +638,27 @@ function resetApi (over) {
     vm.pollAttempt = 0
     await vm.tickPoll()
     await settle(vm)
-    assert.strictEqual(vm.rowList[0].verifiedForJobId, 'OLD', 'OLD 已核验并记录所属任务')
+    assert.strictEqual(vm.rowList[0].cmpJobId, 'OLD')
 
-    // 同文档出现 NEW（已 SUCCEEDED）
-    listImpl = function () { return Promise.resolve({ ok: true, data: { rows: [{ documentId: 'D1', latestJob: { cmpJobId: 'NEW', nativeState: 'SUCCEEDED' } }], total: 1 } }) }
+    // 同文档出现 NEW（仍在解析）
+    listImpl = function () { return Promise.resolve({ ok: true, data: { rows: [{ documentId: 'D1', latestJob: { cmpJobId: 'NEW', nativeState: 'QUEUED' } }], total: 1 } }) }
     await vm.loadDocuments()
     const r = vm.rowList[0]
     assert.strictEqual(r.cmpJobId, 'NEW')
-    assert.strictEqual(r.verifiedForJobId, null, '换代必须复位核验标记，否则新任务永远不核验')
+    assert.strictEqual(r.verificationState || null, null, '换代不得沿用旧任务的核验结论')
 
     const before = calls.job
+    vm.polling = false
     await vm.tickPoll()
     await settle(vm)
-    assert.ok(calls.job > before, 'NEW 必须被核验一次')
-    assert.strictEqual(vm.rowList[0].verifiedForJobId, 'NEW')
+    assert.ok(calls.job > before, 'NEW（非终态）必须获得自己的状态查询')
+    assert.strictEqual(vm.rowList[0].cmpJobId, 'NEW')
     vm.stopPolling()
   })
 
-  await test('R7-1 same task unavailable result is queried only once', async function () {
+  await test('R7-1 列表对终态任务零查询（SUCCEEDED 不再为核验而轮询）', async function () {
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：**本批有意改变**——终态任务不查询、不核验。
+    // 原"同一任务只核验一次"的保护意图在详情页由 in-flight 去重保证（见 cmp-detail-verify.cjs）。
     resetApi({
       list: function () { return Promise.resolve({ ok: true, data: { rows: [{ documentId: 'D2', latestJob: { cmpJobId: 'J2', nativeState: 'SUCCEEDED' } }], total: 1 } }) },
       job: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'J2', nativeState: 'SUCCEEDED', resultAvailable: false } }) }
@@ -654,35 +667,37 @@ function resetApi (over) {
     await vm.loadDocuments()
     vm.stopPolling(); while (vm.polling) { await tick(5) }
     vm.pollAttempt = 0
+    const before = calls.job
+    vm.polling = false
     await vm.tickPoll()
-    await settle(vm)
-    const after1 = calls.job
+    vm.polling = false
     await vm.tickPoll()
-    await settle(vm)
-    assert.strictEqual(calls.job, after1, '同一任务结果不可用只核验一次，不得重复慢核验')
+    await tick(20)
+    assert.strictEqual(calls.job, before, '终态任务不得被轮询，更不得触发完整核验')
     vm.stopPolling()
   })
 
-  await test('R7-1 local row carries verification marker to displayed row', async function () {
+  await test('R7-1 本地行与显示行共享同一状态对象（终态后零查询）', async function () {
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：列表不再做核验，"核验标记贯通"改由详情页验证。
+    // 列表侧保留的等价保护：本地行的状态写入必须能被显示行看到，且终态后不再查询。
     resetApi({
       list: function () { return Promise.resolve({ ok: true, data: { rows: [{ documentId: 'DOC1', latestJob: { cmpJobId: 'JL', nativeState: 'SUCCEEDED' } }], total: 1 } }) },
       createJob: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'JL', nativeState: 'QUEUED' } }) },
-      job: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'JL', nativeState: 'SUCCEEDED', resultAvailable: false } }) }
+      job: function () { return Promise.resolve({ ok: true, data: { cmpJobId: 'JL', nativeState: 'SUCCEEDED', syncState: 'SYNCED' } }) }
     })
     const vm = makeVm()
     vm.onFileChange({ raw: file('a.pdf') })
     await tick(60)
     vm.stopPolling(); while (vm.polling) { await tick(5) }
-    vm.pollAttempt = 0
-    await vm.tickPoll()
-    await settle(vm)
     const shown = vm.rowList[0]
-    assert.strictEqual(shown.verifiedForJobId, 'JL', '本地行的核验标记必须贯通到显示行')
-    assert.strictEqual(vm.localRows[0].verifiedForJobId, 'JL', '源本地行也必须记录')
+    assert.strictEqual(queue.stateTargetOf(shown).clientUploadId, vm.localRows[0].clientUploadId,
+      '显示行的写入目标必须是同一本地行对象')
+    vm.pollAttempt = 0
     const before = calls.job
+    vm.polling = false
     await vm.tickPoll()
-    await settle(vm)
-    assert.strictEqual(calls.job, before, '本地行不得因标记丢失而重复核验')
+    await tick(20)
+    assert.strictEqual(calls.job, before, '终态后本地行也不得再被查询')
     vm.stopPolling()
   })
 

@@ -8,6 +8,7 @@ const assert = require('assert')
 const ROOT = path.resolve(__dirname, '../..')
 const Vue = require(path.join(ROOT, 'node_modules/vue/dist/vue.common.dev.js'))
 const SFC = fs.readFileSync(path.resolve(ROOT, 'src/views/cmp/index.vue'), 'utf8')
+const js = require(path.resolve(ROOT, 'src/api/cmp/jobStatus'))
 
 let passed = 0
 let failures = 0
@@ -98,27 +99,22 @@ function tick (ms) { return new Promise(function (r) { setTimeout(r, ms || 0) })
   })
 
   await test('P1-2B new task invalidates previous success', async function () {
-    // 第一次：OLD 任务已完成
+    // TASK-CMP-READ-PERFORMANCE-04 §5.2：列表不再做完整核验，因此"旧可用结论"改由
+    // 列表侧手工注入（模拟历史残留），验证**换代必须清除它**——原断言意图保留。
     listImpl = function () {
       return Promise.resolve({ ok: true, data: { rows: [{ documentId: 'D1', displayName: 'x.pdf', latestJob: { cmpJobId: 'OLD', nativeState: 'SUCCEEDED' } }], total: 1 } })
     }
-    // 轮询入口（轻量状态）必须给出可解析响应，否则 tickPoll 判失败、不走核验
     jobImpl = function () {
-      return Promise.resolve({ ok: true, data: { cmpJobId: 'OLD', nativeState: 'SUCCEEDED', syncState: 'SYNCED', resultVerification: 'NOT_CHECKED', resultAvailable: false } })
+      return Promise.resolve({ ok: true, data: { cmpJobId: 'OLD', nativeState: 'RUNNING', syncState: 'SYNCED', resultVerification: 'NOT_CHECKED', resultAvailable: false } })
     }
-    verifyImpl = null
     const vm = mountWorkbench()
     await vm.loadDocuments()
     const row1 = vm.rowList[0]
-    // 本批：SUCCEEDED 本身只是解析终态；"解析完成"必须来自对当前身份的完整核验结论。
-    // 原断言"已确认可用的任务显示完成"意图保留，改为写入核验结论（与生产同形）。
-    verifyImpl = function (jobId) {
-      return Promise.resolve({ ok: true, data: { cmpJobId: jobId, nativeState: 'SUCCEEDED', resultVerification: 'CHECKED', resultAvailable: true } })
-    }
-    await vm.tickPoll()
-    await tick(10)
-    assert.strictEqual(vm.rowList[0].verificationState, 'AVAILABLE', '完整核验结论必须落地')
-    assert.strictEqual(vm.parseOf(vm.rowList[0]).text, '解析完成')
+    // 注入一个"OLD 已核验可用"的残留结论
+    row1.verificationState = 'AVAILABLE'
+    row1.verificationKey = js.identityKey(js.resultIdentityOf(Object.assign({}, row1, { cmpJobId: 'OLD' })))
+    row1.resultAvailable = true
+    assert.strictEqual(vm.parseOf(row1).text, '解析完成')
 
     // 同文档出现**新任务** NEW（RUNNING）
     listImpl = function () {
