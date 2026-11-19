@@ -172,14 +172,6 @@
           />
           <div v-else class="cmp-muted">结果区仅在解析完成且校验通过后展示。</div>
         </el-card>
-
-        <el-card v-if="sourceUrl" shadow="never" class="cmp-card">
-          <div slot="header" class="cmp-card-header">
-            <span>原件回查（第 {{ sourcePage }} 页）</span>
-            <el-button type="text" size="mini" @click="closeSourceViewer">关闭</el-button>
-          </div>
-          <iframe :src="sourceUrl" class="cmp-source-frame" title="原件回查" />
-        </el-card>
       </div>
 
       <!-- 右侧：要求条目面板（TASK-CMP-ITEMS-01 正式 54 条目目录，替换原演示属性面板） -->
@@ -199,6 +191,17 @@
         />
       </div>
     </div>
+
+    <el-dialog
+      :visible="!!sourceUrl"
+      :title="sourcePage ? `原件回查（第 ${sourcePage} 页）` : '原件回查'"
+      class="cmp-source-dialog"
+      fullscreen
+      append-to-body
+      @close="closeSourceViewer"
+    >
+      <iframe v-if="sourceUrl" :src="sourceUrl" class="cmp-source-frame" title="原件回查" />
+    </el-dialog>
   </div>
 </template>
 
@@ -856,7 +859,22 @@ export default {
 .cmp-text { margin: 4px 0; white-space: pre-wrap; }
 .cmp-table { margin-top: 4px; }
 .cmp-image img { max-width: 100%; border: 1px solid #ebeef5; }
-.cmp-source-frame { width: 100%; height: 480px; border: none; }
+.cmp-source-dialog ::v-deep .el-dialog.is-fullscreen {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.cmp-source-dialog ::v-deep .el-dialog__body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  padding: 0;
+}
+.cmp-source-frame {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+}
 .cmp-field { margin-bottom: 12px; }
 .cmp-field-label { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
 .cmp-field-checkbox { margin-top: 4px; }
