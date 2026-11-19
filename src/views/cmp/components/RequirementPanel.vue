@@ -45,7 +45,7 @@
           />
           <div v-else v-loading="overviewLoading" class="cmp-req-groups">
             <div v-for="g in groupsView" :key="g.groupId" class="cmp-req-group">
-              <div class="cmp-req-group-title">{{ g.sourceCode }} {{ g.labelZh }}</div>
+              <div class="cmp-req-group-title">{{ g.labelZh }}</div>
               <!-- A.7（CMP-G08）原表未列具体条目：不进 54 项分母，不伪造条目 -->
               <div v-if="g.empty" class="cmp-req-empty">原表未列具体条目</div>
               <div
