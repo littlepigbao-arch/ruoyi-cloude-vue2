@@ -106,17 +106,18 @@ module.exports = {
           ['^' + process.env.VUE_APP_BASE_API + '/cmp']: ''
         }
       },
-      // ===== 单机清册专用开发代理：/dev-api/inventory → ruoyi-inventory 转发服务 =====
+      // ===== 单机清册专用开发代理：/dev-api/inventory/v1/** → ruoyi-inventory 服务 /v1/** =====
       // 与 CMP 同理：必须位于通用 /dev-api 规则之前，避免清册请求被先匹配改写到 8080 网关。
-      // 生产走网关 /inventory/** StripPrefix=1 → 本服务，路径与开发代理一致。
+      // 前端 URL 含 /v1（inventoryClient），剥掉 /dev-api/inventory 后直接落服务 /v1/**；
+      // 生产网关 /inventory/** StripPrefix=1 行为与此一致。
       [process.env.VUE_APP_BASE_API + '/inventory']: {
         // 默认指向本机 ruoyi-inventory 转发服务（9303，X-API-Key 由服务端保管）；
-        // INVENTORY_PROXY_TARGET 可覆盖（如 Java 未启动时直连 8848 演示服务做前端单侧联调）
+        // INVENTORY_PROXY_TARGET 可覆盖转发服务地址
         target: process.env.INVENTORY_PROXY_TARGET || 'http://127.0.0.1:9303',
         changeOrigin: true,
         pathRewrite: {
-          // 前端 URL 不含 /v1：/dev-api/inventory/jobs 剥前缀后补上游前缀，即 /api/v1/inventory/jobs
-          ['^' + process.env.VUE_APP_BASE_API + '/inventory']: '/api/v1/inventory'
+          // 剥掉 /dev-api/inventory：/dev-api/inventory/v1/jobs → /v1/jobs（与网关 StripPrefix=1 一致）
+          ['^' + process.env.VUE_APP_BASE_API + '/inventory']: ''
         }
       },
       [process.env.VUE_APP_BASE_API]: {

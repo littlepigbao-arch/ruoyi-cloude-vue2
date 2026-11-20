@@ -10,7 +10,10 @@
 import axios from 'axios'
 import { getToken } from '@/utils/auth'
 
-// 开发代理：/dev-api/inventory → 本地演示 8848（vue.config.js；生产经网关 /inventory/** StripPrefix=1）
+// 路径映射（与 cmp 一致）：前端 URL 含 /v1/**，
+//   开发代理 /dev-api/inventory/v1/jobs → ruoyi-inventory 服务 /v1/jobs（vue.config.js 剥前缀）；
+//   生产网关 /inventory/v1/jobs → StripPrefix=1 → 服务 /v1/jobs；
+// 服务内部再转发到 8848 的 /api/v1/inventory/jobs。
 const BASE = (process.env.VUE_APP_BASE_API || '') + '/inventory'
 
 // 上游错误形状：FastAPI 的 detail 可能是字符串，也可能是校验错误数组；8848 任务的
@@ -41,6 +44,7 @@ function classify (httpStatus, body, message) {
   var kind = 'SERVER'
   if (!status) kind = 'NETWORK'
   else if (status === 401) kind = 'AUTH'
+  else if (status === 403) kind = 'FORBIDDEN'
   else if (status === 404) kind = 'NOT_FOUND'
   else if (status === 409) kind = 'CONFLICT'
   else if (status === 413) kind = 'TOO_LARGE'
@@ -121,7 +125,7 @@ export function uploadReference (file) {
   data.append('file', file)
   return request({
     method: 'post',
-    url: '/references',
+    url: '/v1/references',
     data: data,
     // 由浏览器生成带 boundary 的 multipart 头；参考文件上限 32 MiB，放宽时限
     timeout: 120000
@@ -132,7 +136,7 @@ export function uploadReference (file) {
 export function submitJob (payload, idempotencyKey) {
   return request({
     method: 'post',
-    url: '/jobs',
+    url: '/v1/jobs',
     data: payload,
     headers: { 'Idempotency-Key': idempotencyKey },
     timeout: 120000
@@ -141,17 +145,17 @@ export function submitJob (payload, idempotencyKey) {
 
 /** 查询生成任务状态（轮询高频路径，短时限）。 */
 export function getJob (jobId) {
-  return request({ method: 'get', url: '/jobs/' + encodeURIComponent(jobId), timeout: 15000 })
+  return request({ method: 'get', url: '/v1/jobs/' + encodeURIComponent(jobId), timeout: 15000 })
 }
 
 /** 待确认后继续：沿用同一任务 ID。 */
 export function continueJob (jobId) {
-  return request({ method: 'post', url: '/jobs/' + encodeURIComponent(jobId) + '/continue', timeout: 30000 })
+  return request({ method: 'post', url: '/v1/jobs/' + encodeURIComponent(jobId) + '/continue', timeout: 30000 })
 }
 
 /** 下载生成结果 ZIP。 */
 export function downloadJob (jobId) {
-  return request({ method: 'get', url: '/jobs/' + encodeURIComponent(jobId) + '/download', responseType: 'blob', timeout: 300000 })
+  return request({ method: 'get', url: '/v1/jobs/' + encodeURIComponent(jobId) + '/download', responseType: 'blob', timeout: 300000 })
 }
 
 /** 提交比对：multipart（comparison_type / previous_file / current_file）。 */
@@ -162,7 +166,7 @@ export function submitComparison (type, previous, current, idempotencyKey) {
   data.append('current_file', current)
   return request({
     method: 'post',
-    url: '/comparisons',
+    url: '/v1/comparisons',
     data: data,
     headers: { 'Idempotency-Key': idempotencyKey, 'Content-Type': undefined },
     timeout: 180000
@@ -170,11 +174,11 @@ export function submitComparison (type, previous, current, idempotencyKey) {
 }
 
 export function getComparison (comparisonId) {
-  return request({ method: 'get', url: '/comparisons/' + encodeURIComponent(comparisonId), timeout: 15000 })
+  return request({ method: 'get', url: '/v1/comparisons/' + encodeURIComponent(comparisonId), timeout: 15000 })
 }
 
 export function downloadComparison (comparisonId) {
-  return request({ method: 'get', url: '/comparisons/' + encodeURIComponent(comparisonId) + '/download', responseType: 'blob', timeout: 300000 })
+  return request({ method: 'get', url: '/v1/comparisons/' + encodeURIComponent(comparisonId) + '/download', responseType: 'blob', timeout: 300000 })
 }
 
 export default { uploadReference, submitJob, getJob, continueJob, downloadJob, submitComparison, getComparison, downloadComparison }
