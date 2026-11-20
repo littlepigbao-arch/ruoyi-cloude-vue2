@@ -314,6 +314,23 @@ export function getContentUsage (documentId) {
   })
 }
 
+// AI 填充预览（TASK-CMP-AI-FILL-05）：服务端建两棵树 → 调 AI → 校验归并。
+// 只读接口，不写任何正式值；与保存是**不同操作**，在途键单独（不与预览/保存互顶）。
+export function previewAiFill (documentId, payload) {
+  return requestJson({
+    method: 'post',
+    url: '/v1/documents/' + encodeURIComponent(documentId) + '/ai-fill/preview',
+    data: payload,
+    timeout: RESULT_VERIFY_TIMEOUT_MS,
+    _cmpOp: 'ai-fill'
+    // r16 P2：AI 填充**不做在途合并**。它的输入是完整的两棵树 + 人工草稿，
+    // 任何差异（草稿 S1/S2、结果身份、目录版本）都必须各自送达；
+    // 早前只把 documentId/身份/目录版本放入合并键，仍会合并"草稿不同"的请求，
+    // 导致第二次调用拿到第一次的响应。此处改为每次独立请求。
+    // （低频只读预览，牺牲少量去重，换取请求与结果一一对应。）
+  })
+}
+
 /** 预览同版本资产（复核 P1-2(3)）：必须携带预览响应里的 resultIdentity。 */
 export function getResultAsset (documentId, assetId, identity) {
   const id = identity || {}
@@ -353,5 +370,6 @@ export default {
   getPropertyValue,
   getPropertyValueAsset,
   getContentUsage,
-  getResultAsset
+  getResultAsset,
+  previewAiFill
 }

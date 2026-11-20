@@ -184,7 +184,9 @@ export default {
     // 父组件持有的"未结算保存"保护：为真时禁止再次提交
     unsettled: { type: Boolean, default: false },
     // 按结果身份读取预览图（父组件提供，避免弹窗直接依赖全局 api）
-    getPreviewAsset: { type: Function, required: true }
+    getPreviewAsset: { type: Function, required: true },
+    // r17：父组件已有的章节选择（AI 草稿 / 人工草稿 / 编辑器选择）
+    initialSections: { type: Array, default: function () { return [] } }
   },
   data () {
     return {
@@ -371,6 +373,7 @@ export default {
       if (v) {
         this.errorText = ''
         this.assertContext()
+        this.seedDraftFromParent()
       }
     },
     /**
@@ -394,6 +397,41 @@ export default {
      * 注意：**不得**触碰父组件的 submitUnsettled/savePending——已发出的保存不是取消。
      * 本方法只处理本地草稿与预览生命周期。
      */
+    findTreeNode (sid, nodes) {
+      const list = nodes || this.treeData || []
+      for (let i = 0; i < list.length; i++) {
+        const n = list[i]
+        if (n.id === sid) return n
+        const hit = this.findTreeNode(sid, n.children)
+        if (hit) return hit
+      }
+      return null
+    },
+    /**
+     * r17：用父组件的选择回灌初始草稿（打开弹窗时调用）；只接受属于当前章节树的 id。
+     */
+    seedDraftFromParent () {
+      const wanted = Array.isArray(this.initialSections) ? this.initialSections : []
+      if (wanted.length === 0) return
+      const rows = []
+      const seen = Object.create(null)
+      const self = this
+      wanted.forEach(function (sid) {
+        if (seen[sid]) return
+        const node = self.findTreeNode(sid)
+        if (!node) return
+        seen[sid] = true
+        rows.push({
+          id: sid,
+          label: node.label || node.title || sid,
+          order: typeof node.order === 'number' ? node.order : 0,
+          includeDescendants: false
+        })
+      })
+      if (rows.length === 0) return
+      this.draft = rows
+      this.draftContextSignature = this.contextSignature
+    },
     invalidateDraft (reason) {
       this.previewEpoch += 1
       this.revokePreviewUrls()

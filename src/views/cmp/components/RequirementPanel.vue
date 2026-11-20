@@ -33,6 +33,73 @@
             <span class="cmp-muted">（填充进度，不是合格率）</span>
             <span v-if="progressInfo.stale > 0" class="cmp-muted">｜来源版本待核对 {{ progressInfo.stale }}</span>
           </div>
+          <!-- AI 填充（TASK-CMP-AI-FILL-05）：一次点击由服务端配对整套条目，
+               只生成会话草稿，不写正式值；已有保存与人工草稿优先保留。 -->
+          <div class="cmp-ai-fill">
+            <div class="cmp-ai-fill-bar">
+              <el-button
+                size="small"
+                type="primary"
+                :loading="aiFillInFlight"
+                :disabled="!canStartAiFill"
+                @click="startAiFill"
+              >AI 填充</el-button>
+              <el-radio-group
+                v-if="aiFillPreview"
+                v-model="aiFillFilter"
+                size="mini"
+                class="cmp-ai-fill-filter"
+              >
+                <el-radio-button label="all">全部</el-radio-button>
+                <el-radio-button label="manual">仅待人工</el-radio-button>
+              </el-radio-group>
+              <el-button
+                v-if="aiFillPreview"
+                size="mini"
+                type="text"
+                @click="clearAiFill"
+              >清除结果</el-button>
+            </div>
+            <el-alert
+              v-if="aiFillNotice"
+              :title="aiFillNotice"
+              :type="aiFillNoticeType"
+              :closable="false"
+              show-icon
+              class="cmp-inline-alert"
+            />
+            <template v-if="aiFillPreview">
+              <div class="cmp-ai-fill-summary cmp-muted">
+                AI 草稿 {{ aiFillCounts.AI_FILLED }}｜待人工 {{ aiFillCounts.MANUAL_REQUIRED }}｜已有保存 {{ aiFillCounts.SAVED }}｜人工草稿 {{ aiFillCounts.MANUAL_DRAFT }}（合计 {{ aiFillCounts.total }}）
+                <span v-if="aiFillManualApplied > 0">｜已套用 {{ aiFillManualApplied }} 条 AI 草稿</span>
+              </div>
+              <div class="cmp-ai-fill-groups">
+                <div v-for="g in aiFillGroupsView" :key="g.groupId" class="cmp-ai-fill-group">
+                  <div class="cmp-req-group-title">{{ g.labelZh }}</div>
+                  <div
+                    v-for="it in g.items"
+                    :key="it.propertyId"
+                    class="cmp-ai-fill-item"
+                    :class="'is-' + aiFillMetaOf(it).group"
+                    @click="focusAiFillItem(it)"
+                  >
+                    <div class="cmp-req-item-head">
+                      <el-tag size="mini" :type="aiFillMetaOf(it).type">{{ aiFillMetaOf(it).label }}</el-tag>
+                      <span class="cmp-ai-fill-title">{{ it.labelZh }}</span>
+                    </div>
+                    <div v-if="it.sectionNumbers && it.sectionNumbers.length" class="cmp-ai-fill-src">
+                      来源：{{ it.sectionNumbers.join('、') }}
+                      <span v-if="it.sectionPages && it.sectionPages.length">（第 {{ it.sectionPages.join('、') }} 页）</span>
+                    </div>
+                    <div v-else-if="it.reasonLabel" class="cmp-ai-fill-src cmp-muted">
+                      {{ it.reasonLabel }}<span v-if="it.reasonDetail">：{{ it.reasonDetail }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+          </div>
+
           <!-- 查询等待/失败必须如实说明；失败时保留**上次成功读取**的内容并标注，
                绝不清空成"0 已保存"或空目录（§4 / SQ14） -->
           <el-alert
@@ -135,6 +202,7 @@
         :get-preview-asset="getDialogPreviewAsset"
         :save-handler="saveViaDialog"
         :unsettled="submitUnsettled || savePending"
+        :initial-sections="transferInitialSections"
         @saved="onDialogSaved"
         @conflict="onDialogConflict"
         @save-error="onDialogSaveError"
@@ -262,6 +330,16 @@ import {
   isUsageUsable,
   mergeSectionBlocks
 } from '@/api/cmp/contentUsage'
+import {
+  buildPreviewPayload,
+  validatePreviewResponse,
+  groupPreview,
+  summarize,
+  filterGroups,
+  isApplicable,
+  identityKey,
+  stateMeta
+} from '@/api/cmp/aiFill'
 
 // 正式 54 条目面板（TASK-CMP-ITEMS-01，契约 CONTRACT.md §6/§7）。
 // 目录单一来源：GET /v1/requirement-catalog；状态概览：GET /v1/documents/{id}/requirement-values。
@@ -310,6 +388,39 @@ export default {
       // TASK-CMP-UX-IMPORT-02 §5.1：穿梭弹窗与草稿（草稿只在此暂存，不算持久占用）
       transferVisible: false,
       draftSections: [],
+      // TASK-CMP-AI-FILL-05：AI 填充（只读预览 → 会话草稿；不写正式值）
+      aiFillPreview: null,
+      aiFillGroups: [],
+      aiFillInFlight: false,
+      aiFillFilter: 'all',
+      aiFillNotice: '',
+      aiFillNoticeType: 'info',
+      // r15 P1：**单调递增请求代次**。文档/身份键可重复（A→B→A 会得到同一个键），
+      // 因此不能用键判断"谁是当前请求"——只有代次相等才是当前请求。
+      aiFillSeq: 0,
+      aiFillActiveSeq: 0,
+      // 发起时的上下文快照（文档 + 结果身份 + 目录版本），用于响应身份核对
+      aiFillContext: null,
+      // 已套用的 AI 草稿 {propertyId: [sectionIds]}（仅本会话展示，不写正式值）
+      aiFillApplied: {},
+      // r15/r16：人工编辑记录 {propertyId: [sectionIds]}——切换条目/文档后仍按条目恢复。
+      // **作用域**：只对 aiFillDraftScopeKey 所代表的 (文档, 结果身份) 有效；
+      // 换文档或换解析版本后整体清空（S2 在新结构里可能代表别的内容或不存在）。
+      aiFillManualEdits: {},
+      aiFillDraftScopeKey: '',
+      // r19 P1：**编辑器当前选择属于哪个结果身份**。换版后旧选择即便 id 相同也不得提交。
+      selectedSectionOwner: '',
+      // r20：上一次结构身份的语义键（用于区分"真换版"与"同一结果重载"）
+      lastStructureIdentityKey: undefined,
+      // r19：换版时被作废的旧选择（用于识别同名旧值复活）
+      staleSelection: null,
+      // r19 P1：当前预览对应的选择快照（选择一变，旧预览即作废）
+      previewOwner: null,
+      // r16/r17：按条目记录"载入的 AI 建议" {propertyId: [sectionIds]}——
+      // 单槽位会在浏览另一条时被覆盖，导致旧条目的基线错位（r17 P2）。
+      aiFillLoaded: {},
+      // r15 P2：未编辑的 AI 草稿来源（与人工编辑分开记录；重跑时**不**作为保护项提交）
+      aiFillAutoDrafts: {},
       contentUsage: null,
       expandedEn: {},
       includeDescendants: false,
@@ -414,6 +525,60 @@ export default {
         // 复核 .cir4 P1：待核对态下不允许再提交（须先核对历史并显式解除）
         !this.savePending
     },
+    // ---------------- AI 填充（TASK-CMP-AI-FILL-05） ----------------
+    /** 当前会话的结果身份键（文档 + jobId/attemptNo/manifestSha256）。 */
+    aiFillCurrentKey () {
+      return identityKey(this.documentId, this.structureIdentity)
+    },
+    /** 发起条件：目录有效、有身份、未在途、未处于未结算/待核对态。 */
+    canStartAiFill () {
+      return !!this.catalog && !this.catalogInvalidReason &&
+        !!this.structureIdentity && !this.aiFillInFlight &&
+        !this.previewInFlight && !this.saveInFlight &&
+        !this.submitUnsettled && !this.savePending &&
+        !!this.catalog.catalogVersion
+    },
+    aiFillCounts () {
+      return summarize(this.aiFillGroups)
+    },
+    aiFillGroupsView () {
+      return filterGroups(this.aiFillGroups, this.aiFillFilter)
+    },
+    /**
+     * r18/r19：当前结果身份的标识（= 草稿作用域键 文档|jobId|attemptNo|manifestSha256）。
+     * 唯一实现点——草稿 owner、编辑器选择 owner、块归属判定都读这里。
+     * （此前误放在 methods 中，被当作函数引用比较，导致版本戳形同虚设。）
+     */
+    aiFillSectionOwner () {
+      return this.aiFillDraftScopeKey || ''
+    },
+    /** r20：身份对象的语义键（值相同即为同一结果，与对象引用无关）。 */
+    identityKeyOf (identity) {
+      return identityKey(this.documentId, identity)
+    },
+    /** r19：编辑器当前选择是否属于当前结果身份。 */
+    editorSelectionCurrent () {
+      return this.selectedSectionOwner === this.aiFillSectionOwner
+    },
+    /** 打开弹窗时要回灌的章节选择（编辑器当前选择 > 人工草稿 > AI 建议）。 */
+    transferInitialSections () {
+      const pid = this.selectedPropertyId
+      if (!pid) return []
+      // r19：只回灌属于当前结果身份的编辑器选择（换版后旧选择不回灌）
+      if (this.selectedSectionIds.length > 0 && this.editorSelectionCurrent) {
+        return this.selectedSectionIds.slice()
+      }
+      const rec = this.aiFillManualEdits && this.aiFillManualEdits[pid]
+      if (rec && rec.owner === this.aiFillSectionOwner && rec.sectionIds.length > 0) {
+        return rec.sectionIds.slice()
+      }
+      const loaded = this.aiFillLoaded && this.aiFillLoaded[pid]
+      return loaded ? loaded.slice() : []
+    },
+    aiFillManualApplied () {
+      return Object.keys(this.aiFillApplied || {}).length
+    },
+
     // 本地预判（最终以服务端 409 为准）：浏览身份 vs 概览携带的当前身份
     staleWarning () {
       return willConflictOnSave(this.structureIdentity, this.overview && this.overview.resultIdentity)
@@ -451,9 +616,18 @@ export default {
     })
   },
   watch: {
+    // r21 P1：**唯一**的 documentId 监听。此前这里与下方另有一个同名 watcher——
+    // 对象字面量重复键会静默覆盖，后一个没有 immediate，导致首次挂载不加载目录、
+    // 「AI 填充」按钮永不出现（Chrome 实测目录请求 0 次）。
+    // 首次初始化（immediate）与换文档清理必须集中在这一个 handler 里。
     documentId: {
       immediate: true,
-      handler () { this.bootstrap() }
+      handler (now, before) {
+        if (before !== undefined && now !== before) {
+          this.resetAiFillForDocumentSwitch()
+        }
+        this.bootstrap()
+      }
     },
     verificationState (now, before) {
       // 父页核验结论变化（含确定可用）：按新身份重新读取概览/历史，旧结论不沿用
@@ -465,12 +639,63 @@ export default {
       this.loadOverview()
       this.loadHistory()
     },
-    structureIdentity () {
+    structureIdentity (next, prev) {
       // 结构（重）加载后：清除版本冲突锁，刷新概览
       this.versionConflict = false
       this.conflictMessage = ''
+      // r20 P2：**只有语义变化才算换版**。父组件重新加载同一结果时会从响应新建
+      // 身份对象（值相同、引用不同）——若按引用变化清空，人工草稿会被无谓丢弃。
+      // 语义键内联计算（不依赖任何注入的方法，watcher 首次触发也安全）
+      const keyOf = function (id) {
+        if (!id) return ''
+        return [
+          this.documentId || '',
+          id.jobId || '',
+          id.attemptNo === undefined || id.attemptNo === null ? '' : String(id.attemptNo),
+          id.manifestSha256 || ''
+        ].join('|')
+      }.bind(this)
+      if (this.lastStructureIdentityKey === undefined) {
+        this.lastStructureIdentityKey = keyOf(prev)
+      }
+      const nextKey = keyOf(next)
+      const sameResult = this.lastStructureIdentityKey === nextKey
+      this.lastStructureIdentityKey = nextKey
+      if (!sameResult) {
+        // TASK-CMP-AI-FILL-05：结果身份变化 → 旧 AI 结果整体作废
+        this.aiFillPreview = null
+        this.aiFillGroups = []
+        this.aiFillApplied = {}
+        this.aiFillNotice = ''
+        // r16 P1：草稿作用域随结果身份变化——旧身份下的人工草稿一律作废
+        this.resetAiFillDraftScope()
+        // r19 P1：换版入口一并作废编辑器选择、预览与回灌
+        this.invalidateSelectionForNewResult()
+      }
       this.loadOverview()
-    }
+    },
+    // r16 P1：**真实修改入口**——用户在章节树上改选即记录人工编辑（不依赖点 AI 行）。
+    selectedSectionIds () {
+      // r19：只有"在换版之后发生的选择变化"才属于当前身份。
+      // 换版入口先把 owner 置空（invalidateSelectionForNewResult）；此后任何
+      // 值变化（用户改选 / 程序载入）才把它标为当前身份——避免同名旧值被认领。
+      // 与"被换版作废的旧选择"完全相同 → 不认领为当前身份（同名旧值不得复活）
+      const stale = this.staleSelection
+      const current = Array.isArray(this.checkedSectionIds) ? this.checkedSectionIds : []
+      const sameAsStale = !!stale && stale.propertyId === this.selectedPropertyId &&
+        stale.sections.length === current.length &&
+        stale.sections.every(function (sid, i) { return sid === current[i] })
+      this.selectedSectionOwner = sameAsStale ? '' : this.aiFillSectionOwner
+      // 只在"确实出现非空选择变化"时才清掉旧值标记——否则换版后的空选择
+      // （watcher 第一跳）会提前把它消费掉，同名旧值随后就能复活。
+      if (!sameAsStale && current.length > 0) this.staleSelection = null
+      this.captureManualEditFromEditor()
+      this.invalidatePreviewIfSelectionChanged()
+    },
+    // 切换条目：切走前把当前条目的选择落入记录（否则改选随 selectItem 复位而丢失）
+    selectedPropertyId (next, prev) {
+      if (prev && prev !== next) this.captureManualEditFromEditor(prev)
+    },
   },
   beforeDestroy () {
     this.itemFlight.cancelAll()
@@ -478,6 +703,19 @@ export default {
     this.revokePanelObjectUrls()
   },
   methods: {
+    /** r21：换文档时的清理（由唯一 documentId watcher 在非首次时调用）。 */
+    resetAiFillForDocumentSwitch () {
+      // TASK-CMP-AI-FILL-05：切换文档 → 旧 AI 结果与在途标志全部作废
+      // r16 P1：草稿跨文档绝不复用（章节 ID 在另一文档里无意义）
+      this.resetAiFillDraftScope()
+      this.invalidateSelectionForNewResult()
+      this.aiFillPreview = null
+      this.aiFillGroups = []
+      this.aiFillApplied = {}
+      this.aiFillNotice = ''
+      this.aiFillInFlight = false
+      this.aiFillRequestKey = ''
+    },
     hasHistoryOnly,
     /** 当前身份作用域键：概览"上次成功读取"只在同一作用域内有效。 */
     identityScopeKey () {
@@ -564,6 +802,9 @@ export default {
           this.overviewError = ''
           this.overviewLoadedAt = Date.now()
           this.overviewLoadedKey = this.identityScopeKey()
+          // r15 P2：正式概览回读后，用它合并 AI 汇总与结果行——
+          // 已保存条目移入"已有保存"并移除旧 AI 草稿（AI 汇总不得比正式概览滞后）
+          this.mergeOverviewIntoAiFill()
         } else {
           const label = readFailureLabel(res)
           this.overviewError = '[' + label + '] ' + res.message
@@ -638,6 +879,435 @@ export default {
       this.transferVisible = true
       await this.loadContentUsage()
     },
+    // ---------------- AI 填充（TASK-CMP-AI-FILL-05） ----------------
+    /**
+     * 发起 AI 填充预览（只读）：服务端建两棵树并配对，前端只展示与套用草稿。
+     *
+     * 防重复点击：in-flight 标志 + 按钮禁用；迟到响应守卫：发起时记录
+     * (documentId, jobId, attemptNo, manifestSha256)，响应回来若会话身份已变
+     * （切文档/换结果）即丢弃——绝不把旧响应写进新页面或另一文档。
+     */
+    async startAiFill () {
+      if (!this.canStartAiFill) return
+      // r15 P1：每次发起都领取新代次；只有代次仍是当前值时才允许落地
+      this.aiFillSeq += 1
+      const seq = this.aiFillSeq
+      this.aiFillActiveSeq = seq
+      const context = {
+        documentId: this.documentId,
+        identityKey: this.aiFillCurrentKey,
+        catalogVersion: (this.catalog && this.catalog.catalogVersion) || ''
+      }
+      this.aiFillContext = context
+      this.aiFillInFlight = true
+      this.aiFillNotice = ''
+      this.aiFillNoticeType = 'info'
+      const isCurrent = () => seq === this.aiFillActiveSeq &&
+        this.aiFillContext === context &&
+        this.documentId === context.documentId &&
+        this.aiFillCurrentKey === context.identityKey &&
+        ((this.catalog && this.catalog.catalogVersion) || '') === context.catalogVersion
+      try {
+        const payload = buildPreviewPayload({
+          catalogVersion: context.catalogVersion,
+          resultIdentity: this.structureIdentity,
+          manualDrafts: this.currentManualDrafts()
+        })
+        const res = await cmpApi.previewAiFill(this.documentId, payload)
+        if (!isCurrent()) return          // 过期请求：不写任何状态（含在途标志）
+        if (!res || !res.ok) {
+          // r21 P2：重跑失败**保留上一批可用草稿与操作入口**，只提示本次失败
+          this.aiFillNotice = (readFailureLabel(res && res.error) || 'AI 填充未生成') +
+            (this.aiFillPreview ? '（已保留上一次的结果，可继续操作）' : '')
+          this.aiFillNoticeType = 'warning'
+          return
+        }
+        // r15 P1：响应自身的结果身份/目录版本必须与发起时一致，否则不接受
+        const mismatch = this.aiFillResponseMismatch(res.data, context)
+        if (mismatch) {
+          // r21 P2：同失败语义——保留上一批结果
+          this.aiFillNotice = 'AI 填充结果与当前页面不一致：' + mismatch +
+            '（本次结果已丢弃' + (this.aiFillPreview ? '，已保留上一次的结果' : '') + '）'
+          this.aiFillNoticeType = 'warning'
+          return
+        }
+        const check = validatePreviewResponse(res.data, this.catalog && this.catalog.itemCount)
+        if (!check.ok) {
+          // r21 P2：结构不可用同样保留上一批
+          this.aiFillNotice = 'AI 填充结果不可用：' + check.reason +
+            (this.aiFillPreview ? '（已保留上一次的结果，可继续操作）' : '')
+          this.aiFillNoticeType = 'warning'
+          return
+        }
+        this.aiFillPreview = res.data
+        this.aiFillGroups = groupPreview(this.catalog, res.data)
+        this.applyAiFillDrafts(res.data)
+        // r18 P2：重跑后编辑器须与列表一致——当前条目若展示 AI 建议，
+        // 编辑器同步为该建议值（预览/保存取自编辑器，不一致会写错内容）。
+        this.syncEditorToCurrentAiItem()
+        const counts = summarize(this.aiFillGroups)
+        this.aiFillNotice = 'AI 填充完成：草稿 ' + counts.AI_FILLED + ' 条，待人工 ' +
+          counts.MANUAL_REQUIRED + ' 条（未写入正式值，保存仍需逐条确认）'
+        this.aiFillNoticeType = 'success'
+      } catch (e) {
+        if (!isCurrent()) return
+        // r21 P2：异常同样保留上一批草稿
+        this.aiFillNotice = 'AI 填充本次未生成（可重试或继续人工）' +
+          (this.aiFillPreview ? '；已保留上一次的结果' : '')
+        this.aiFillNoticeType = 'warning'
+      } finally {
+        // 只有当前代次才复位在途标志（过期请求不得提前清掉新请求的标记）
+        if (seq === this.aiFillActiveSeq) {
+          this.aiFillInFlight = false
+          this.aiFillContext = null
+        }
+      }
+    },
+    /** 响应与发起上下文不一致时返回原因（结果身份 / 目录版本）。 */
+    aiFillResponseMismatch (data, context) {
+      if (!data) return '响应为空'
+      const rid = data.resultIdentity || {}
+      const wantId = (this.structureIdentity || {})
+      const gotKey = identityKey(context.documentId, {
+        jobId: rid.jobId,
+        attemptNo: rid.attemptNo,
+        manifestSha256: rid.manifestSha256
+      })
+      if (gotKey !== identityKey(context.documentId, wantId)) return '结果身份不符'
+      if (data.catalogVersion && data.catalogVersion !== context.catalogVersion) {
+        return '目录版本不符'
+      }
+      return ''
+    },
+    /**
+     * r18 P2：把编辑器同步为"当前条目在最新 AI 结果里的值"。
+     * 已有真实人工修改的条目保持人工值；其余同步为 AI 建议（或清空）。
+     */
+    syncEditorToCurrentAiItem () {
+      const pid = this.selectedPropertyId
+      if (!pid) return
+      const rec = this.aiFillManualEdits && this.aiFillManualEdits[pid]
+      if (rec && rec.owner === this.aiFillSectionOwner && rec.sectionIds.length > 0) {
+        this.selectedSectionIds = rec.sectionIds.slice()
+        return
+      }
+      const fresh = this.findAiFillItem(pid)
+      if (fresh && isApplicable(fresh)) {
+        this.setAiFillLoaded(pid, fresh.sectionIds)
+        this.selectedSectionIds = fresh.sectionIds.slice()
+      } else {
+        this.clearAiFillLoaded(pid)
+        this.selectedSectionIds = []
+      }
+    },
+    /** 在最新 AI 结果里按 propertyId 查条目。 */
+    findAiFillItem (pid) {
+      let hit = null
+      ;(this.aiFillGroups || []).forEach(function (g) {
+        (g.items || []).forEach(function (it) {
+          if (it.propertyId === pid) hit = it
+        })
+      })
+      return hit
+    },
+    /**
+     * 用正式概览（权威回读）合并 AI 结果：SAVED/待核对的条目以概览为准，
+     * 从 AI 草稿中移除，并从汇总计数里改记为"已有保存"。
+     */
+    mergeOverviewIntoAiFill () {
+      if (!this.aiFillPreview || !this.overview) return
+      const saved = {}
+      ;((this.overview.groups) || []).forEach(function (g) {
+        (g.items || []).forEach(function (it) {
+          if (it.state === 'SAVED' || it.state === 'SOURCE_VERSION_STALE') {
+            saved[it.propertyId] = it.state
+          }
+        })
+      }, this)
+      if (Object.keys(saved).length === 0) return
+      const applied = {}
+      Object.keys(this.aiFillApplied || {}).forEach(function (pid) {
+        if (!saved[pid]) applied[pid] = this.aiFillApplied[pid].slice()
+      }, this)
+      this.aiFillApplied = applied
+      const groups = this.aiFillGroups.map(function (g) {
+        return Object.assign({}, g, {
+          items: (g.items || []).map(function (it) {
+            if (!saved[it.propertyId]) return it
+            return Object.assign({}, it, {
+              state: 'SAVED',
+              stateMeta: stateMeta('SAVED'),
+              reasonCode: '',
+              reasonLayer: 'CMP_VERIFIED',
+              reasonLabel: '',
+              reasonDetail: ''
+            })
+          })
+        })
+      })
+      this.aiFillGroups = groups
+    },
+    /** 当前会话内的人工草稿选择（保护优先：这些条目不被 AI 覆盖，由服务端判定）。 */
+    currentManualDrafts () {
+      // r15/r16：只有**人工编辑过**的选择才作为保护项提交：
+      //   - 未编辑的 AI 草稿（含"只打开未改选"）→ 不提交，重跑时允许服务端重新匹配；
+      //   - 草稿作用域必须与当前 (文档, 结果身份) 一致，跨文档/跨版本一律不提交。
+      const out = {}
+      if (!this.aiFillDraftInCurrentScope()) return out
+      Object.keys(this.aiFillManualEdits || {}).forEach(function (pid) {
+        const rec = this.aiFillManualEdits[pid]
+        // r18：既有人工草稿必须**属于当前结果身份**才提交（ID 相同也不跨版本复用）
+        if (!rec || rec.owner !== this.aiFillSectionOwner) return
+        const secs = this.filterSectionsOfCurrentResult(rec.sectionIds)
+        if (secs.length > 0) out[pid] = secs
+      }, this)
+      const pid = this.selectedPropertyId
+      if (pid && this.checkedSectionIds.length > 0 &&
+          this.selectedSectionOwner === this.aiFillSectionOwner &&
+          this.isManualDeviation(pid, this.checkedSectionIds)) {
+        const secs = this.filterSectionsOfCurrentResult(this.checkedSectionIds)
+        if (secs.length > 0) out[pid] = secs
+      }
+      return out
+    },
+    /** 草稿作用域是否仍属当前文档与结果身份。 */
+    aiFillDraftInCurrentScope () {
+      return this.aiFillDraftScopeKey === this.aiFillCurrentKey
+    },
+    /**
+     * r18：章节 ID 到"所属结果身份"的映射。S1 在新旧解析结果里可能存在但代表
+     * 不同内容——仅按 ID 过滤无法识别这种换版，必须同时核对产生该草稿的身份。
+     */
+    /** 记录某条目"载入的 AI 建议"（基线）；人工修改判定以此为准。 */
+    setAiFillLoaded (pid, sectionIds) {
+      if (!pid) return
+      const next = Object.assign({}, this.aiFillLoaded || {})
+      next[pid] = Array.isArray(sectionIds) ? sectionIds.slice() : []
+      this.aiFillLoaded = next
+    },
+    clearAiFillLoaded (pid) {
+      const next = Object.assign({}, this.aiFillLoaded || {})
+      delete next[pid]
+      this.aiFillLoaded = next
+    },
+    /**
+     * r17 P1：按**当前解析结果**过滤章节 ID——换文档/换版本后，旧 ID 绝不再进入请求。
+     * （服务端会拒绝未知章节，但客户端不应先把脏数据发出去。）
+     */
+    filterSectionsOfCurrentResult (sectionIds) {
+      const valid = {}
+      ;(this.sectionTreeWithBlocks || []).forEach(function walk (n) {
+        if (!n) return
+        if (n && n.id) valid[n.id] = true
+        ;(n.children || []).forEach(walk)
+      })
+      return (Array.isArray(sectionIds) ? sectionIds : []).filter(function (sid) {
+        return valid[sid] === true
+      })
+    },
+    /** 当前编辑器值是否偏离"载入的 AI 建议"（偏离 = 人工修改）。 */
+    isManualDeviation (pid, sectionIds) {
+      const loadedMap = this.aiFillLoaded || {}
+      const b0 = loadedMap[pid]
+      if (!b0) return true                    // 没有载入基线 → 视为人工选择
+      const a = Array.isArray(sectionIds) ? sectionIds : []
+      const b = Array.isArray(b0) ? b0 : []
+      if (a.length !== b.length) return true
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return true
+      }
+      return false
+    },
+    /**
+     * r16 P1：从**真实修改入口**记录人工选择（watcher 调用，不依赖点 AI 行）。
+     * 只记录偏离 AI 建议的选择；与载入建议相同 → 视为"未编辑"，并撤掉旧记录。
+     */
+    captureManualEditFromEditor (pidArg) {
+      // 只处理**当前条目**的编辑器选择。切条目时传给 watcher 的 prev 已经离开编辑器，
+      // 此时 selectedSectionIds 属于新条目——绝不能拿它当 prev 的选择
+      // （否则"先看 A 的 S2 再看 B 的 S1"会把 S2 记成 B 的人工草稿）。
+      const pid = pidArg || this.selectedPropertyId
+      if (!pid) return
+      if (pid !== this.selectedPropertyId) return      // prev 条目：无当前选区可采
+      // r19：选择本身必须属于当前结果身份（换版后同名旧值不得认领为人工草稿）
+      if (this.selectedSectionOwner !== this.aiFillSectionOwner) return
+      if (!this.aiFillDraftInCurrentScope()) return
+      const secs = this.checkedSectionIds || []
+      if (secs.length === 0) return                    // 清空不记为草稿
+      const next = Object.assign({}, this.aiFillManualEdits || {})
+      if (this.isManualDeviation(pid, secs)) {
+        next[pid] = { sectionIds: secs.slice(), owner: this.aiFillSectionOwner }
+      } else {
+        delete next[pid]                               // 仍等于 AI 建议 → 不是人工草稿
+      }
+      this.aiFillManualEdits = next
+    },
+    /**
+     * r19 P1：换结果身份/换文档时作废"与旧结果绑定的一切"——
+     * 编辑器选择（含选中章节）、已展示的预览与预览资产。
+     * 只动展示与选择，不触碰正式值与已保存历史。
+     */
+    invalidateSelectionForNewResult () {
+      // r19：清空选择的同时记住"被作废的旧选择"，下一次出现**完全相同**的
+      // 选择值时（例如旧值被同名 id 重新带进来）不得认领为新身份的选择。
+      this.staleSelection = {
+        propertyId: this.selectedPropertyId,
+        sections: (this.selectedSectionIds || []).slice()
+      }
+      this.selectedSectionIds = []
+      this.selectedSectionOwner = ''
+      this.previewView = null
+      this.previewOwner = null
+      this.previewIdentity = null
+      this.revokePanelObjectUrls()
+      this.previewInFlight = false
+    },
+    /** r16 P1：清空草稿作用域（换文档/换结果身份时调用）。 */
+    resetAiFillDraftScope () {
+      this.aiFillManualEdits = {}
+      this.aiFillLoaded = {}
+      this.aiFillDraftScopeKey = this.aiFillCurrentKey
+    },
+    /**
+     * 套用 AI 草稿到会话（不动正式值）。
+     * 只接受 isApplicable 的条目（AI_FILLED 且有来源）；保存/人工草稿/待人工一律不套用，
+     * 避免覆盖已有正式值与人工编辑。
+     */
+    applyAiFillDrafts (preview) {
+      const entries = (preview && preview.entries) || []
+      const applied = {}
+      const auto = {}
+      entries.forEach(function (e) {
+        if (isApplicable(e)) {
+          applied[e.propertyId] = e.sectionIds.slice()
+          auto[e.propertyId] = e.sectionIds.slice()   // 标记"未编辑的 AI 草稿"
+        }
+      })
+      this.aiFillApplied = applied
+      this.aiFillAutoDrafts = auto
+      // 人工编辑记录保留：已被用户改过的条目，其人工选择优先于新 AI 结论
+      const merged = {}
+      Object.keys(this.aiFillManualEdits || {}).forEach(function (pid) {
+        const rec = this.aiFillManualEdits[pid]
+        if (rec && Array.isArray(rec.sectionIds)) merged[pid] = rec
+      }, this)
+      this.aiFillManualEdits = merged
+    },
+    /** 点选 AI 结果条目：切到该条目并把它的 AI 草稿放进当前编辑器（仍须用户预览/保存）。 */
+    focusAiFillItem (item) {
+      if (!item) return
+      const pid = item.propertyId
+      const samePid = this.selectedPropertyId === pid
+      // 记录人工选择只有**一个执行点**：selectedSectionIds / selectedPropertyId 的 watcher。
+      // 此处不再重复记录（双重记录会让"入口失效应"被掩盖）。
+      if (!this.aiFillDraftInCurrentScope()) this.resetAiFillDraftScope()
+      if (!samePid) {
+        const target = this.findGroupedItem(this.groupsView, pid)
+        if (target) this.selectItem(target)
+      }
+      const rec = this.aiFillManualEdits && this.aiFillManualEdits[pid]
+      const keep = rec && rec.owner === this.aiFillSectionOwner ? rec.sectionIds : null
+      if (keep && keep.length > 0) {
+        // r18：恢复人工值，但**不得**把基线改成人工值——否则 watcher 会认为
+        // "等于载入建议"而把这条人工草稿撤掉（复核 P1-b）。
+        this.selectedSectionIds = keep.slice()
+        this.syncDraftFromSelection(pid, keep)
+      } else if (isApplicable(item)) {
+        // r16 P2：载入的是 **AI 建议**（不是人工草稿）——只打开未改选不进入保护项
+        this.setAiFillLoaded(pid, item.sectionIds)
+        this.selectedSectionIds = item.sectionIds.slice()
+        this.syncDraftFromSelection(pid, item.sectionIds)
+      } else if (!samePid) {
+        this.clearAiFillLoaded(pid)
+        this.selectedSectionIds = []
+      }
+    },
+    /**
+     * r22/T5：把"编辑器当前选中的章节"同步到草稿展示（draftSections）。
+     * focusAiFillItem 只设置了 selectedSectionIds；若不回填，用户会看到
+     * "尚未选择章节"却又能预览——AI 带入了什么不可见（T5 实测缺陷）。
+     */
+    syncDraftFromSelection (pid, sectionIds) {
+      if (!pid || !Array.isArray(sectionIds) || sectionIds.length === 0) {
+        this.draftSections = []
+        return
+      }
+      const self = this
+      const rows = []
+      const seen = {}
+      sectionIds.forEach(function (sid) {
+        if (seen[sid]) return
+        seen[sid] = true
+        const node = self.findSectionInTree(sid)
+        rows.push({
+          id: sid,
+          label: node ? (node.label || node.title || sid) : sid,
+          order: node && typeof node.order === 'number' ? node.order : 0,
+          includeDescendants: false
+        })
+      })
+      this.draftSections = rows
+    },
+    /** 在当前章节树里按 sectionId 查找（用于草稿展示的标签）。 */
+    findSectionInTree (sid, nodes) {
+      const list = nodes || this.sectionTreeWithBlocks || []
+      for (let i = 0; i < list.length; i++) {
+        const n = list[i]
+        if (n && n.id === sid) return n
+        const hit = this.findSectionInTree(sid, n && n.children)
+        if (hit) return hit
+      }
+      return null
+    },
+    /** 记录人工编辑（用于切走再回来后恢复，并作为重跑时的保护项）。 */
+    setManualEdit (pid, sectionIds) {
+      if (!pid) return
+      if (!this.aiFillDraftInCurrentScope()) this.resetAiFillDraftScope()
+      const next = Object.assign({}, this.aiFillManualEdits || {})
+      if (Array.isArray(sectionIds) && sectionIds.length > 0) {
+        next[pid] = { sectionIds: sectionIds.slice(), owner: this.aiFillSectionOwner }
+      } else {
+        delete next[pid]
+      }
+      this.aiFillManualEdits = next
+    },
+    /**
+     * r17 P1：把弹窗提交的章节集合记为人工草稿（弹窗关闭后仍生效）。
+     * 只记当前条目；与载入建议相同则撤销记录。
+     */
+    recordManualFromPayload (payload) {
+      const pid = (payload && payload.propertyId) || this.selectedPropertyId
+      if (!pid) return
+      if (!this.aiFillDraftInCurrentScope()) return
+      const secs = this.filterSectionsOfCurrentResult(payload && payload.sectionIds)
+      if (secs.length === 0) return
+      const next = Object.assign({}, this.aiFillManualEdits || {})
+      if (this.isManualDeviation(pid, secs)) {
+        next[pid] = { sectionIds: secs.slice(), owner: this.aiFillSectionOwner }
+      } else {
+        delete next[pid]
+      }
+      this.aiFillManualEdits = next
+      // 编辑器同步（弹窗确认后，回查/预览以同一选择为准）
+      if (this.selectedPropertyId === pid) {
+        this.selectedSectionIds = secs.slice()
+      }
+    },
+    /** AI 结果条目的展示元信息（模板不得直接解引用 it.stateMeta，CI10 约束）。 */
+    aiFillMetaOf (item) {
+      if (item && item.stateMeta) return item.stateMeta
+      return stateMeta(item && item.state)
+    },
+    /** 清除 AI 结果（不触碰已保存数据与用户手动编辑的章节选择）。 */
+    clearAiFill () {
+      this.aiFillPreview = null
+      this.aiFillGroups = []
+      this.aiFillApplied = {}
+      this.aiFillLoaded = {}
+      this.aiFillFilter = 'all'
+      this.aiFillNotice = ''
+    },
+
     /** 拉取占用（只读接口）；失败时置为不可用，弹窗据此禁用"加入"。 */
     async loadContentUsage () {
       try {
@@ -649,6 +1319,8 @@ export default {
     },
     /** 弹窗内预览：沿用与服务端一致的装配与身份校验。 */
     previewViaDialog (payload) {
+      // r17 P1：弹窗里选定的章节即人工草稿——与编辑器同口径记录（只记偏离 AI 建议的）。
+      this.recordManualFromPayload(payload)
       return cmpApi.previewPropertyValues(this.documentId, payload)
     },
     /** 按结果身份读取预览图（.cux3 P2-1）：绝不退回最新资产。 */
@@ -726,14 +1398,64 @@ export default {
         this.panelError = '[' + res.kind + '] ' + res.message
       }
     },
+    /**
+     * r19 P1：选择一旦变化，旧预览就不再代表"即将保存的内容"——必须作废。
+     * 比较 (条目, 章节, 含子章节) 三元组；不同则清空预览与资产。
+     */
+    /** r20：当前预览上下文快照（发起请求时取一次）。 */
+    previewSnapshot () {
+      return {
+        documentId: this.documentId,
+        identityKey: this.aiFillCurrentKey,
+        propertyId: this.selectedPropertyId,
+        includeDescendants: this.includeDescendants === true,
+        sections: (this.checkedSectionIds || []).slice()
+      }
+    },
+    /** r20：响应到达时核对快照是否仍是当前上下文（文档/身份/条目/章节/含子章节）。 */
+    previewSnapshotStillCurrent (snap) {
+      if (!snap) return false
+      if (this.documentId !== snap.documentId) return false
+      if (this.aiFillCurrentKey !== snap.identityKey) return false
+      if (this.selectedPropertyId !== snap.propertyId) return false
+      if ((this.includeDescendants === true) !== snap.includeDescendants) return false
+      const cur = this.checkedSectionIds || []
+      if (cur.length !== snap.sections.length) return false
+      for (let i = 0; i < cur.length; i++) {
+        if (cur[i] !== snap.sections[i]) return false
+      }
+      return true
+    },
+    invalidatePreviewIfSelectionChanged () {
+      const owner = this.previewOwner
+      if (!owner || !this.previewView) return
+      const same = (owner.identityKey === undefined || owner.identityKey === this.aiFillCurrentKey) &&
+        owner.propertyId === this.selectedPropertyId &&
+        owner.includeDescendants === this.includeDescendants &&
+        owner.sections.length === this.checkedSectionIds.length &&
+        owner.sections.every(function (sid, i) { return sid === this.checkedSectionIds[i] }, this)
+      if (!same) {
+        this.previewView = null
+        this.previewOwner = null
+        this.previewIdentity = null
+        this.revokePanelObjectUrls()
+      }
+    },
     async previewValues () {
       if (!this.canPreview) return
       const token = this.itemFlight.begin()
       this.previewInFlight = true
       this.panelError = ''
+      // r20 P1：**发起时固定上下文**（文档 + 结果身份 + 条目 + 章节 + 含子章节）。
+      // 迟到响应若与当前上下文不符，一律丢弃——不得把旧内容写回可见预览。
+      const snapshot = this.previewSnapshot()
       try {
         const res = await cmpApi.previewPropertyValues(this.documentId, this.buildFormalPayload())
         if (!this.itemFlight.isCurrent(token)) return
+        if (!this.previewSnapshotStillCurrent(snapshot)) {
+          // 换版/改选/切条目后返回：丢弃正文与错误，保持当前（可能已清空的）预览
+          return
+        }
         if (res.ok) {
           const value = (res.data && res.data.value) || { items: [] }
           const items = Array.isArray(value.items) ? value.items : []
@@ -744,12 +1466,21 @@ export default {
             resultIdentity: (res.data && res.data.resultIdentity) || null
           }
           this.previewIdentity = this.previewView.resultIdentity
-          this.loadPreviewImages(items)
+          // r19/r20：记录本次预览对应的上下文（来自发起时的快照，不读当前编辑器）
+          this.previewOwner = {
+            propertyId: snapshot.propertyId,
+            includeDescendants: snapshot.includeDescendants,
+            sections: snapshot.sections.slice(),
+            identityKey: snapshot.identityKey
+          }
+          this.loadPreviewImages(items, snapshot)
         } else {
           this.handlePreviewError(res)
         }
       } catch (e) {
-        if (this.itemFlight.isCurrent(token)) this.panelError = '预览异常：' + e.message
+        if (this.itemFlight.isCurrent(token) && this.previewSnapshotStillCurrent(snapshot)) {
+          this.panelError = '预览异常：' + e.message
+        }
       } finally {
         this.itemFlight.end(token)
         if (this.itemFlight.isCurrent(token)) this.previewInFlight = false
@@ -972,7 +1703,7 @@ export default {
         }
       }
     },
-    loadPreviewImages (items) {
+    loadPreviewImages (items, snapshot) {
       // 复核 P1-2(3)：图片必须按**预览装配时的结果身份**读取，不能取最新资产——
       // 否则预览正文来自旧版本而图片来自新版本，画面与内容不一致。
       this.revokePreviewObjectUrls()
@@ -983,10 +1714,10 @@ export default {
         return
       }
       for (const item of (items || [])) {
-        if (item.type === 'image' && item.assetId) this.ensurePreviewImage(item.assetId, identity)
+        if (item.type === 'image' && item.assetId) this.ensurePreviewImage(item.assetId, identity, snapshot)
       }
     },
-    ensurePreviewImage (assetId, identity) {
+    ensurePreviewImage (assetId, identity, snapshot) {
       if (!assetId || this.previewAssetUrls[assetId]) return
       const token = this.itemFlight.begin()
       // §6.2：按结果身份的资产走**共享队列**（键含完整身份，不同版本不串图）
@@ -994,6 +1725,8 @@ export default {
         { documentId: this.documentId, assetId: assetId }, identity)
       req.promise.then((blob) => {
         if (!this.itemFlight.isCurrent(token)) return
+        // r20：图片同样按发起时的上下文核对——换版/改选后的迟到图片不得写回
+        if (snapshot && !this.previewSnapshotStillCurrent(snapshot)) return
         if (blob && typeof URL !== 'undefined') {
           this.$set(this.previewAssetUrls, assetId, URL.createObjectURL(blob))
         }
@@ -1094,4 +1827,16 @@ export default {
 .cmp-block-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
 .cmp-source-chip { font-size: 12px; color: #606266; background: #f4f4f5; border-radius: 3px; padding: 1px 6px; }
 .cmp-saved-item { padding: 4px 0; border-bottom: 1px dashed #ebeef5; }
+.cmp-saved-item { padding: 4px 0; border-bottom: 1px dashed #ebeef5; }
+/* AI 填充（TASK-CMP-AI-FILL-05） */
+.cmp-ai-fill { margin: 8px 0 12px; padding: 8px; border: 1px solid #ebeef5; border-radius: 4px; }
+.cmp-ai-fill-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cmp-ai-fill-filter { margin-left: auto; }
+.cmp-ai-fill-summary { margin: 8px 0 6px; font-size: 12px; }
+.cmp-ai-fill-groups { max-height: 420px; overflow-y: auto; }
+.cmp-ai-fill-item { padding: 6px; border-bottom: 1px dashed #ebeef5; cursor: pointer; }
+.cmp-ai-fill-item:hover { background: #f5f7fa; }
+.cmp-ai-fill-item.is-manual { background: #fdf6ec; }
+.cmp-ai-fill-title { margin-left: 6px; }
+.cmp-ai-fill-src { font-size: 12px; color: #606266; margin-top: 2px; }
 </style>

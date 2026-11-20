@@ -19,7 +19,9 @@ const KIND = Object.freeze({
   CONTENT_USAGE: 'content-usage',
   RESULT_ASSET: 'result-asset',
   LIST_DOCUMENTS: 'list-documents',
-  DOCUMENT_DETAIL: 'document-detail'
+  DOCUMENT_DETAIL: 'document-detail',
+  // TASK-CMP-AI-FILL-05：AI 填充预览（与保存/取值是不同的只读操作）
+  AI_FILL: 'ai-fill'
 })
 
 function isPlainObject (v) {
