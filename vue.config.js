@@ -99,10 +99,24 @@ module.exports = {
       //     剥 /dev-api/cmp 后即为 /v1/**，与契约三列映射表"后端收到 /v1/documents"一致，
       //     避免 /v1/v1 双重前缀。
       [process.env.VUE_APP_BASE_API + '/cmp']: {
-        target: 'http://127.0.0.1:9302',
+        // T5：CMP 目标可由环境变量覆盖（默认保持 9302，不改变既有行为）
+        target: process.env.CMP_PROXY_TARGET || 'http://127.0.0.1:9302',
         changeOrigin: true,
         pathRewrite: {
           ['^' + process.env.VUE_APP_BASE_API + '/cmp']: ''
+        }
+      },
+      // ===== 单机清册专用开发代理：/dev-api/inventory → ruoyi-inventory 转发服务 =====
+      // 与 CMP 同理：必须位于通用 /dev-api 规则之前，避免清册请求被先匹配改写到 8080 网关。
+      // 生产走网关 /inventory/** StripPrefix=1 → 本服务，路径与开发代理一致。
+      [process.env.VUE_APP_BASE_API + '/inventory']: {
+        // 默认指向本机 ruoyi-inventory 转发服务（9303，X-API-Key 由服务端保管）；
+        // INVENTORY_PROXY_TARGET 可覆盖（如 Java 未启动时直连 8848 演示服务做前端单侧联调）
+        target: process.env.INVENTORY_PROXY_TARGET || 'http://127.0.0.1:9303',
+        changeOrigin: true,
+        pathRewrite: {
+          // 前端 URL 不含 /v1：/dev-api/inventory/jobs 剥前缀后补上游前缀，即 /api/v1/inventory/jobs
+          ['^' + process.env.VUE_APP_BASE_API + '/inventory']: '/api/v1/inventory'
         }
       },
       [process.env.VUE_APP_BASE_API]: {
