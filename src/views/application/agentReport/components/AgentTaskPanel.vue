@@ -25,7 +25,34 @@
         <p v-if="selectedArtifact">列：{{ selectedArtifact.columns.join('、') }}（共 {{ selectedArtifact.rowCount }} 行，含表头）</p>
         <p v-else-if="!loadingResults && !resultArtifacts.length">当前没有可用结果；请先完成只读分析，修改工作簿后需重新分析。</p>
         <el-button size="mini" type="primary" :disabled="!selectedArtifact || busy || operating || loadingResults" @click="startSelectedResult">{{ resultNewSheet ? '新建 Sheet 并写入所选结果' : '将所选结果写入当前选区' }}</el-button>
+        <el-button size="mini" :disabled="!selectedArtifact || busy || operating || loadingResults || resultPreviewLoading" @click="openResultArtifactPreview">预览前 {{ resultPreviewRowLimit }} 行</el-button>
       </template>
+    </div>
+    <div v-if="enabled" class="readonly-result-preview">
+      <el-button size="mini" :disabled="busy || operating || previewLoadingResults" @click="loadPreviewResultArtifacts">预览分析结果（只读）</el-button>
+      <template v-if="previewPickerOpen">
+        <p>只读预览，不代表可写回。仅显示当前版本最近 30 项已完成只读任务的结果；本页仅支持分块（chunked）存储制品。</p>
+        <el-select v-model="previewSelectedRef" placeholder="选择要预览的分析结果" :disabled="busy || operating || previewLoadingResults">
+          <el-option v-for="item in previewResultArtifacts" :key="item.selection.resultRef" :value="item.selection.resultRef"
+            :label="item.goal + ' · ' + item.rowCount + '行 × ' + item.columnCount + '列 · ' + item.selection.resultRef.slice(0, 8)" />
+        </el-select>
+        <p v-if="previewSelectedArtifact">列：{{ previewSelectedArtifact.columns.join('、') }}（共 {{ previewSelectedArtifact.rowCount }} 行，含表头）</p>
+        <p v-else-if="!previewLoadingResults && !previewResultArtifacts.length">当前没有可预览结果；请先完成只读分析，修改工作簿后需重新分析。</p>
+        <el-alert v-if="previewExcludedInline > 0" :title="previewInlineNotice" type="info" :closable="false" />
+        <el-button size="mini" type="primary" :disabled="!previewSelectedArtifact || previewLoadingResults || resultPreviewLoading" @click="openPreviewResultArtifact">预览前 {{ resultPreviewRowLimit }} 行</el-button>
+      </template>
+    </div>
+    <div v-if="resultPreviewOpen" class="result-artifact-preview">
+      <p v-if="resultPreviewLoading">正在按 C1 分页有界预取制品内容（一次一页，至多前 {{ resultPreviewRowLimit }} 行）…</p>
+      <el-alert v-if="resultPreviewError" :title="resultPreviewError" type="warning" :closable="false" />
+      <template v-else-if="resultPreviewRows.length">
+        <p>制品 {{ resultPreviewRef.slice(0, 8) }} · 共 {{ resultPreviewMeta && resultPreviewMeta.rowCount != null ? resultPreviewMeta.rowCount : '未知' }} 行 · 已按页预取 {{ resultPreviewRows.length }} 行<span v-if="resultPreviewRows.length > resultPreviewDisplayRows.length || resultPreviewColumns.length > resultPreviewDisplayColumns.length">（仅展示前 {{ resultPreviewDisplayRows.length }} 行、{{ resultPreviewDisplayColumns.length }} 列）</span></p>
+        <div v-if="resultPreviewColumns.length" class="result-preview-grid"><table><tr><th v-for="column in resultPreviewDisplayColumns" :key="column">{{ column }}</th></tr><tr v-for="(row, rowIndex) in resultPreviewDisplayRows" :key="rowIndex"><td v-for="column in resultPreviewDisplayColumns" :key="column">{{ resultArtifactCellText(row[column]) }}</td></tr></table></div>
+        <p v-else>制品行结构无法推断列名，仅提供下载，不做表格展示。</p>
+        <el-button v-if="resultPreviewHasMore" size="mini" :disabled="resultPreviewLoading" @click="loadMoreResultArtifactPreview">{{ resultPreviewMoreLabel }}</el-button>
+      <el-alert v-if="resultPreviewCapped" title="已达预览上限（累计行数上限），后续行不再加载；这是有界预取的内存保护，不代表制品内容到此为止" type="info" :closable="false" />
+      </template>
+      <p v-else-if="!resultPreviewLoading && !resultPreviewError">制品暂无数据行。</p>
     </div>
     <template v-if="run && run.runId">
       <strong>{{ run.goal }}</strong>
@@ -63,10 +90,27 @@
 
 <script>
 import { agentCapabilities, agentRequest, activeAgent, getAgent } from '@/api/ai/agent'
+import { getArtifact, getArtifactChunks } from '@/api/ai/dataset'
 import { createOperationId } from '../change-capture'
 import ReadDisplayResult from './ReadDisplayResult.vue'
 import { classifyAiActions, submitControlledCall, createOrResolveControlledRun, resolveControlledCreation } from '../controlled-write-executor'
 const TERMINAL = ['COMPLETED', 'CANCELLED', 'FAILED']
+// C4 切片 4：结果制品有限预取。预览行数上界 N=50 行：初始预取走 C1 keyset 分页（服务端 CHUNK_ROWS=5000 行/页、
+// 一次一页），累计达 N 即停、nextCursor=null 提前收尾，绝不一次拉全量；"加载更多"一次点击恰续取一页（每页仍有界）。
+const RESULT_ARTIFACT_PREVIEW_ROWS = 50
+// 元数据容量门（C1 数据面预算同口径）：AgentTools.MAX_CELLS=200000（20 万格），cells=rows×cols≥rows，
+// 故 row_count 超 20 万不可能出自 C1 数据面；byte_size 上界按同规模产物取 1GB 观测上界（20 万格×保守 5KB/格）。
+// 超门或状态不可读 → 结构化提示，绝不发 chunks 请求。
+const RESULT_ARTIFACT_PREVIEW_MAX_ROW_COUNT = 200000
+const RESULT_ARTIFACT_PREVIEW_MAX_BYTES = 1024 * 1024 * 1024
+// C1 统一状态门可读态：ACTIVE 之外 PINNED 亦为可读态（pin 语义 ACTIVE→PINNED，固定即跳过 TTL）；
+// EXPIRED/INVALIDATED/未知态一律拒绝预取。只读表格渲染上界防 DOM 过载（数据仍按页有界累计）。
+const RESULT_ARTIFACT_PREVIEW_READABLE_STATUS = ['ACTIVE', 'PINNED']
+const RESULT_ARTIFACT_PREVIEW_DISPLAY_ROWS = 200
+// F2（终审 P2）：块内未消费部分的保留上限。服务端单块可达数千行，若只取 50 行就前进游标会漏行；
+// 因此保留块内剩余行（连续分页），同时用该上限约束累计内存（超出即停止加载并明示）。
+const RESULT_ARTIFACT_PREVIEW_MAX_ROWS = 500
+const RESULT_ARTIFACT_PREVIEW_DISPLAY_COLUMNS = 16
 export default {
   name: 'AgentTaskPanel',
   components: { ReadDisplayResult },
@@ -75,12 +119,22 @@ export default {
     readDisplayEnabled: false, readDisplayResults: [], readDisplayLoading: false, readDisplayError: '', readDisplayRunId: null,
     resultSheetWritesEnabled: false, resultNewSheet: false, resultSheetName: '', resultSheetRows: 3, resultSheetColumns: 2,
     resultArtifacts: [], selectedResultRef: '', resultPickerOpen: false, loadingResults: false, resultListEpoch: 0, controlledActions: [], syncRequired: false, generation: 0,
+    // C4-A 只读预览独立状态：数据源为新端点 read-only-results，仅受 enabled 门禁；
+    // 与写回状态（resultArtifacts/selectedResultRef/selectedArtifact）互不赋值，预览项不产生写回授权。
+    previewResultArtifacts: [], previewSelectedRef: '', previewPickerOpen: false, previewLoadingResults: false, previewListEpoch: 0, previewExcludedInline: 0, previewTotalCandidates: 0,
+    resultPreviewOpen: false, resultPreviewLoading: false, resultPreviewError: '', resultPreviewRef: '', resultPreviewMeta: null, resultPreviewColumns: [], resultPreviewRows: [], resultPreviewCursor: null, resultPreviewHasMore: false, resultPreviewEpoch: 0, resultPreviewPending: [], resultPreviewCapped: false,
     useAgent: false, allowOverwrite: false, run: null, events: [], error: '', answer: '', details: false,
     timer: null, heartbeatTimer: null, polling: false, operating: false, responseEpoch: 0, responseSequence: 0, acceptedStateSequence: 0,
     clientId: createOperationId(), pendingRequest: null, pendingKind: null, creationUncertain: false }),
   computed: { activeRun() { return !!(this.run && this.run.runId && !TERMINAL.includes(this.run.status)) },
     busy() { return this.activeRun || this.syncRequired }, statusLabel() { return this.label(this.run.status) },
-    selectedArtifact() { return this.resultArtifacts.find(item => item.selection.resultRef === this.selectedResultRef) } },
+    selectedArtifact() { return this.resultArtifacts.find(item => item.selection.resultRef === this.selectedResultRef) },
+    previewSelectedArtifact() { return this.previewResultArtifacts.find(item => item.selection.resultRef === this.previewSelectedRef) },
+    previewInlineNotice() { return this.previewExcludedInline > 0 ? '另有 ' + this.previewExcludedInline + ' 个结果因 inline 存储本页不支持预览' : '' },
+    resultPreviewRowLimit() { return RESULT_ARTIFACT_PREVIEW_ROWS },
+    resultPreviewMoreLabel() { return this.resultPreviewHasMore && this.resultPreviewMeta ? '已加载前 ' + this.resultPreviewRows.length + ' 行（制品共 ' + (this.resultPreviewMeta.rowCount == null ? '未知' : this.resultPreviewMeta.rowCount) + ' 行），加载更多仅按页续取' : '' },
+    resultPreviewDisplayRows() { return this.resultPreviewRows.slice(0, RESULT_ARTIFACT_PREVIEW_DISPLAY_ROWS) },
+    resultPreviewDisplayColumns() { return this.resultPreviewColumns.slice(0, RESULT_ARTIFACT_PREVIEW_DISPLAY_COLUMNS) } },
   watch: {
     workbookId() { this.resultNewSheet = false; this.resultSheetName = ''; this.attach() },
     busy(value) { this.$emit('busy', value); if (value) this.workspace.lock(true) }
@@ -102,6 +156,9 @@ export default {
       clearTimeout(this.timer); clearInterval(this.heartbeatTimer)
       this.responseEpoch++
       this.readDisplayResults = []; this.readDisplayRunId = null; this.readDisplayLoading = false; this.readDisplayError = ''
+      // C4 切片 4：会话切换/组件销毁同步中止结果制品预取（在途响应由 currentTicket 守卫丢弃）。
+      this.resultPreviewEpoch++; this.resultPreviewOpen = false; this.resultPreviewLoading = false; this.resultPreviewError = ''
+      this.resultPreviewRef = ''; this.resultPreviewMeta = null; this.resultPreviewColumns = []; this.resultPreviewRows = []; this.resultPreviewCursor = null; this.resultPreviewHasMore = false
     },
     stateTicket(runId = null) {
       return { generation: this.generation, epoch: this.responseEpoch, workbookId: this.workbookId, runId, sequence: ++this.responseSequence }
@@ -166,6 +223,7 @@ export default {
       const ticket = this.stateTicket()
       this.run = null; this.events = []; this.error = ''
       this.resultListEpoch++; this.resultArtifacts = []; this.selectedResultRef = ''; this.resultPickerOpen = false; this.loadingResults = false
+      this.previewListEpoch++; this.previewResultArtifacts = []; this.previewSelectedRef = ''; this.previewPickerOpen = false; this.previewLoadingResults = false; this.previewExcludedInline = 0; this.previewTotalCandidates = 0
       if (!this.workbookId) return
       const id = this.workbookId
       this.syncRequired = true; this.workspace.lock(true)
@@ -251,6 +309,157 @@ export default {
         if (this.currentTicket(ticket) && epoch === this.resultListEpoch) this.resultArtifacts = items
       } catch (e) { if (this.currentTicket(ticket) && epoch === this.resultListEpoch) this.error = e.message }
       finally { if (this.currentTicket(ticket) && epoch === this.resultListEpoch) this.loadingResults = false }
+    },
+    // C4-A 只读预览列表：独立端点 read-only-results，仅要求 enabled（服务端仅受总开关门禁），
+    // 与写回列表 loadResultArtifacts 完全独立，两套状态互不赋值。
+    async loadPreviewResultArtifacts() {
+      if (!this.enabled || this.busy || this.operating || this.previewLoadingResults) return
+      const ticket = this.stateTicket(), epoch = ++this.previewListEpoch
+      this.previewLoadingResults = true; this.error = ''; this.previewSelectedRef = ''; this.previewResultArtifacts = []; this.previewPickerOpen = true; this.previewExcludedInline = 0; this.previewTotalCandidates = 0
+      try {
+        const response = await agentRequest('/workspace/' + encodeURIComponent(this.workbookId) + '/read-only-results', null, 'get')
+        if (this.currentTicket(ticket) && epoch === this.previewListEpoch) {
+          this.previewResultArtifacts = Array.isArray(response && response.items) ? response.items : []
+          this.previewExcludedInline = response && response.excluded ? Number(response.excluded.inline) || 0 : 0
+          this.previewTotalCandidates = response && response.excluded ? Number(response.excluded.totalCandidates) || 0 : 0
+        }
+      } catch (e) { if (this.currentTicket(ticket) && epoch === this.previewListEpoch) this.error = e.message }
+      finally { if (this.currentTicket(ticket) && epoch === this.previewListEpoch) this.previewLoadingResults = false }
+    },
+    resultArtifactCellText(value) { return value == null ? '' : String(value) },
+    resultArtifactColumns(rows) {
+      for (const row of rows) if (row && typeof row === 'object' && !Array.isArray(row)) return Object.keys(row)
+      return []
+    },
+    resultArtifactPreviewGate(meta) {
+      if (!meta || typeof meta !== 'object') return 'RESULT_ARTIFACT_META_INVALID: 制品元数据缺失或非法，已停止预取（未发起 chunks 请求）'
+      if (!RESULT_ARTIFACT_PREVIEW_READABLE_STATUS.includes(String(meta.status))) return 'RESULT_ARTIFACT_NOT_ACTIVE: 制品状态 ' + (meta.status == null || meta.status === '' ? '未知' : meta.status) + ' 不可预览（仅 ACTIVE/PINNED 可读，与 C1 统一状态门同口径），未发起 chunks 请求'
+      // F3（终审 P2）：按真实存储类型分流。C1 的小型数据集可存为 inline，chunks 接口会拒绝
+      // （ARTIFACT_NOT_CHUNKED）。此处先判类型，绝不盲目请求 chunks；不支持的形态明确说明限制。
+      const storageKind = String((meta.storageKind !== undefined && meta.storageKind !== null) ? meta.storageKind : (meta.storage_kind !== undefined && meta.storage_kind !== null ? meta.storage_kind : '')).toLowerCase()
+      if (storageKind && storageKind !== 'chunked') return 'ARTIFACT_NOT_CHUNKED: 该制品为 ' + storageKind + ' 存储，本页仅支持分块（chunked）制品的有限预取，已停止（未发起 chunks 请求）'
+      const rowCount = Number(meta.rowCount), byteSize = Number(meta.byteSize)
+      if (meta.rowCount != null && (!Number.isFinite(rowCount) || rowCount > RESULT_ARTIFACT_PREVIEW_MAX_ROW_COUNT)) return 'RESULT_ARTIFACT_BUDGET_EXCEEDED: 制品行数 ' + meta.rowCount + ' 超出 C1 数据面预算上界 ' + RESULT_ARTIFACT_PREVIEW_MAX_ROW_COUNT + '（20 万格口径），未发起 chunks 请求'
+      if (meta.byteSize != null && (!Number.isFinite(byteSize) || byteSize > RESULT_ARTIFACT_PREVIEW_MAX_BYTES)) return 'RESULT_ARTIFACT_BUDGET_EXCEEDED: 制品字节大小 ' + meta.byteSize + ' 超出预取容量上界 ' + RESULT_ARTIFACT_PREVIEW_MAX_BYTES + ' 字节，未发起 chunks 请求'
+      return null
+    },
+    async openResultArtifactPreview() {
+      if (this.resultPreviewLoading) return
+      const entry = this.selectedArtifact
+      if (!entry || !entry.selection || !entry.selection.resultRef) { this.resultPreviewOpen = true; this.resultPreviewError = 'RESULT_ARTIFACT_PREVIEW_EMPTY: 请先在列表中选择要预览的分析结果'; return }
+      await this.prefetchResultArtifactPreview(entry)
+    },
+    // C4-A 只读预览入口：预览项来自只读列表（previewSelectedArtifact），与写回选择完全无关；
+    // 复用同一条有界预取核心（50 首屏、累计 500、epoch/ticket 迟到隔离、chunked 门禁），不产生任何写回状态。
+    // 入参归一：模板 @click 会传入事件对象，仅当入参是真实列表条目（含 selection.resultRef）时直接采用。
+    async openPreviewResultArtifact(entry) {
+      if (this.resultPreviewLoading) return
+      const target = entry && entry.selection && entry.selection.resultRef ? entry : this.previewSelectedArtifact
+      if (!target || !target.selection || !target.selection.resultRef) { this.resultPreviewOpen = true; this.resultPreviewError = 'RESULT_ARTIFACT_PREVIEW_EMPTY: 请先选择要预览的分析结果'; return }
+      await this.prefetchResultArtifactPreview(target)
+    },
+    // 有界预取核心（写回入口与只读预览入口共用；C4 切片 4 原逻辑原样，仅提取复用）：
+    // 元数据门 → keyset 逐页（一次一页）→ 累计 50 停、块内余量保留、迟到响应按 epoch/ticket 丢弃。
+    async prefetchResultArtifactPreview(entry) {
+      const ticket = this.stateTicket()
+      const epoch = ++this.resultPreviewEpoch
+      const resultRef = String(entry.selection.resultRef)
+      this.resultPreviewOpen = true; this.resultPreviewLoading = true; this.resultPreviewError = ''
+      this.resultPreviewRef = resultRef; this.resultPreviewMeta = null; this.resultPreviewColumns = []; this.resultPreviewRows = []
+      this.resultPreviewCursor = null; this.resultPreviewHasMore = false
+      try {
+        // 先读元数据做容量/状态判定：超 C1 预算口径或不可读态直接结构化提示，绝不发 chunks 请求。
+        const metaData = await getArtifact(resultRef)
+        if (!this.currentTicket(ticket) || epoch !== this.resultPreviewEpoch) return
+        const refused = this.resultArtifactPreviewGate(metaData)
+        if (refused) { this.resultPreviewError = refused; return }
+        this.resultPreviewMeta = metaData
+        let cursor = null
+        // 有限预取主循环：keyset 逐页（一次一页），累计达 N 即停；每轮必增行或抛错，调用次数天然有界。
+        while (this.resultPreviewRows.length < RESULT_ARTIFACT_PREVIEW_ROWS) {
+          const chunk = await getArtifactChunks(resultRef, cursor)
+          if (!this.currentTicket(ticket) || epoch !== this.resultPreviewEpoch) return
+          const rows = chunk && Array.isArray(chunk.rows) ? chunk.rows : null
+          if (!rows) throw new Error('ARTIFACT_CHUNK_PAGE_INVALID: chunk 页缺少 rows 数组，预取中止')
+          if (!rows.length && chunk.nextCursor !== null && chunk.nextCursor !== undefined) throw new Error('ARTIFACT_CHUNK_PAGE_INVALID: chunk 页 0 行却声称仍有后续页，预取中止')
+          const need = RESULT_ARTIFACT_PREVIEW_ROWS - this.resultPreviewRows.length
+          const take = rows.slice(0, need)
+          if (take.length && !this.resultPreviewColumns.length) this.resultPreviewColumns = this.resultArtifactColumns(take)
+          this.resultPreviewRows = this.resultPreviewRows.concat(take)
+          cursor = chunk.nextCursor === undefined ? null : chunk.nextCursor
+          // F2：块内未消费部分必须保留，否则"加载更多"会跳到下一块而漏掉本块剩余行。
+          const remainder = rows.slice(take.length)
+          if (remainder.length) {
+            const room = Math.max(0, RESULT_ARTIFACT_PREVIEW_MAX_ROWS - this.resultPreviewRows.length)
+            this.resultPreviewPending = remainder.slice(0, room)
+            this.resultPreviewCapped = remainder.length > room
+            // 注意：绝不丢弃 nextCursor——剩余行消费完后仍需按该游标继续取下一块，否则会丢块。
+          } else {
+            this.resultPreviewPending = []
+          }
+          // 已到最后一页（nextCursor=null）或已达首屏上限即停，不再发多余请求。
+          if (cursor === null || this.resultPreviewRows.length >= RESULT_ARTIFACT_PREVIEW_ROWS) break
+        }
+        this.resultPreviewCursor = cursor
+        this.resultPreviewHasMore = this.resultPreviewPending.length > 0 || cursor !== null
+      } catch (e) {
+        if (this.currentTicket(ticket) && epoch === this.resultPreviewEpoch) this.resultPreviewError = e && e.message ? e.message : String(e)
+      } finally {
+        if (this.currentTicket(ticket) && epoch === this.resultPreviewEpoch) this.resultPreviewLoading = false
+      }
+    },
+    async loadMoreResultArtifactPreview() {
+      if (this.resultPreviewLoading || !this.resultPreviewHasMore || !this.resultPreviewRef) return
+      const ticket = this.stateTicket()
+      const epoch = ++this.resultPreviewEpoch
+      this.resultPreviewLoading = true; this.resultPreviewError = ''
+      try {
+        // F2：先消费上一块里未展示的剩余行（连续分页，不漏行）。
+        if (this.resultPreviewPending.length) {
+          const take = this.resultPreviewPending.slice(0, RESULT_ARTIFACT_PREVIEW_ROWS)
+          this.resultPreviewPending = this.resultPreviewPending.slice(take.length)
+          this.resultPreviewRows = this.resultPreviewRows.concat(take)
+          this.resultPreviewHasMore = this.resultPreviewPending.length > 0 || this.resultPreviewCursor !== null
+          if (this.resultPreviewRows.length >= RESULT_ARTIFACT_PREVIEW_MAX_ROWS) {
+            this.resultPreviewHasMore = false
+            this.resultPreviewCapped = true
+          }
+          return
+        }
+        if (this.resultPreviewRows.length >= RESULT_ARTIFACT_PREVIEW_MAX_ROWS) {
+          this.resultPreviewHasMore = false
+          this.resultPreviewCapped = true
+          return
+        }
+        // "加载更多"仅按页续取：一次点击恰取一页（服务端 chunk 有界），绝不一次拉全量。
+        const chunk = await getArtifactChunks(this.resultPreviewRef, this.resultPreviewCursor)
+        if (!this.currentTicket(ticket) || epoch !== this.resultPreviewEpoch) return
+        const rows = chunk && Array.isArray(chunk.rows) ? chunk.rows : null
+        if (!rows) throw new Error('ARTIFACT_CHUNK_PAGE_INVALID: chunk 页缺少 rows 数组，续取中止')
+        if (!rows.length && chunk.nextCursor !== null && chunk.nextCursor !== undefined) throw new Error('ARTIFACT_CHUNK_PAGE_INVALID: chunk 页 0 行却声称仍有后续页，续取中止')
+        if (!this.resultPreviewColumns.length && rows.length) this.resultPreviewColumns = this.resultArtifactColumns(rows)
+        const needMore = RESULT_ARTIFACT_PREVIEW_ROWS
+        const take = rows.slice(0, needMore)
+        this.resultPreviewRows = this.resultPreviewRows.concat(take)
+        const remainder = rows.slice(take.length)
+        this.resultPreviewCursor = chunk.nextCursor === undefined ? null : chunk.nextCursor
+        if (remainder.length) {
+          const room = Math.max(0, RESULT_ARTIFACT_PREVIEW_MAX_ROWS - this.resultPreviewRows.length)
+          this.resultPreviewPending = remainder.slice(0, room)
+          this.resultPreviewCapped = remainder.length > room
+        } else {
+          this.resultPreviewPending = []
+        }
+        this.resultPreviewHasMore = this.resultPreviewPending.length > 0 || this.resultPreviewCursor !== null
+        if (this.resultPreviewRows.length >= RESULT_ARTIFACT_PREVIEW_MAX_ROWS) {
+          this.resultPreviewHasMore = false
+          this.resultPreviewCapped = true
+        }
+      } catch (e) {
+        if (this.currentTicket(ticket) && epoch === this.resultPreviewEpoch) this.resultPreviewError = e && e.message ? e.message : String(e)
+      } finally {
+        if (this.currentTicket(ticket) && epoch === this.resultPreviewEpoch) this.resultPreviewLoading = false
+      }
     },
     async startSelectedResult() {
       try {
@@ -423,4 +632,9 @@ export default {
 .agent-task ol, .agent-task ul { padding-left: 20px; }
 .result-sheet-dimension { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
 .result-sheet-dimension > span { width: 72px; }
+.result-artifact-preview { margin-top: 8px; min-width: 0; }
+.result-artifact-preview p { margin: 4px 0; }
+.result-preview-grid { max-width: 100%; overflow: auto; }
+.result-preview-grid table { border-collapse: collapse; }
+.result-preview-grid th, .result-preview-grid td { border: 1px solid #dce4ee; padding: 3px 6px; white-space: pre-wrap; min-width: 32px; }
 </style>
