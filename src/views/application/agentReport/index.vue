@@ -94,6 +94,7 @@
         <div class="persist-card">
           <i class="el-icon-loading persist-card__icon"></i>
           <div class="persist-card__title">{{ persistTitle }}</div>
+          <div v-if="persistNote" class="persist-card__hint">{{ persistNote }}</div>
           <el-progress
             :percentage="persistProgress"
             :stroke-width="12"
@@ -209,6 +210,46 @@
         </el-table-column>
       </el-table>
     </el-dialog>
+
+    <!-- C4 只读预览（服务端导入，有界）：自有表格，无编辑器、无保存、无公式重算 -->
+    <el-dialog
+      title="只读预览（服务端导入）"
+      :visible.sync="serverPreviewVisible"
+      width="900px"
+      append-to-body
+    >
+      <template v-if="serverPreview">
+        <el-alert type="info" :closable="false" class="mb8" show-icon
+          :title="'只读预览：' + serverPreview.fileName + ' · 前 ' + serverPreview.returnedRows + ' 行' +
+            (serverPreview.totalRowCount ? '（源共 ' + serverPreview.totalRowCount + ' 行）' : '')">
+          <div class="mono small">
+            不提供编辑、保存与公式重算；未加载的行/列不在本预览内。服务端提示：{{ serverPreview.note || '—' }}
+          </div>
+        </el-alert>
+        <div v-if="serverPreview.colTruncated" class="hint small">
+          仅呈现前 {{ serverPreview.cols.length }} 列（共 {{ serverPreview.colCountTotal }} 列）
+        </div>
+        <el-table :data="serverPreview.rows" size="mini" border max-height="420">
+          <el-table-column prop="rowIndex" label="行" width="70" align="center" />
+          <el-table-column
+            v-for="col in serverPreview.cols"
+            :key="'c' + col"
+            :label="'列 ' + col"
+            min-width="120"
+          >
+            <template slot-scope="scope">
+              <span class="mono small">{{ previewCellText(scope.row.cells[col]) }}</span>
+            </template>
+          </el-table-column>
+        </el-table>
+        <div class="hint small">
+          共 {{ serverPreview.rowCount }} 行 · {{ serverPreview.cellCount }} 个单元格（预览有界，不代表源工作簿全量）
+        </div>
+      </template>
+      <span slot="footer">
+        <el-button size="mini" @click="serverPreviewVisible = false">关闭</el-button>
+      </span>
+    </el-dialog>
   </div>
 </template>
 
@@ -248,7 +289,7 @@ import * as XLSX from 'xlsx'
 import { saveAs } from 'file-saver'
 import AiChatPanel from './components/AiChatPanel.vue'
 import DocumentList from './components/DocumentList.vue'
-import { agentWorkspace, activeAgent } from '@/api/ai/agent'
+import { agentWorkspace, activeAgent, getEffectBatches, reconcileEffect } from '@/api/ai/agent'
 import { executeControlledWrite, sameControlledSnapshot, sameControlledFormatSnapshot, sameControlledFormatTransition, sameControlledFilterSnapshot, sameControlledFilterTransition, sameControlledFormulaSnapshot, sameControlledFormulaTransition, sameControlledMergeSnapshot, sameControlledMergeTransition, sameControlledStructureSnapshot, sameControlledStructureTransition } from './controlled-write-executor'
 import {
   listWorkbooks, getWorkbook, saveWorkbook, deleteWorkbook, renameWorkbook,
@@ -258,11 +299,25 @@ import {
 import { createOperationId, buildManualChanges, buildLightweightManualChanges } from './change-capture'
 import { workingStatePayload, sameWorkspace, versionMutationBinding } from './working-state-sync'
 import { exportWorkbook, exportSheet } from './excel-export'
+// C4 切片 2：服务端导入链客户端（createImportJob 幂等创建 / getImportJob 轮询 / previewImport 有界预览）。
+// 错误语义：code!==200 抛 Error 并挂数值 code/definitive（409 携带结构化 IMPORT_* 拒绝，msg 含 kind/limit/observed）。
+import { createImportJob, getImportJob, previewImport } from '@/api/ai/import'
 
 const LARGE_DATA_CELL_THRESHOLD = 200000
 const LARGE_DATA_ROW_THRESHOLD = 20000
-// 大数据模式：最后一次编辑后 10 分钟自动保存
-const LARGE_DATA_AUTOSAVE_DELAY = 1000 * 60 * 1000
+// 大数据模式：最后一次编辑后延迟自动保存，显式毫秒有单位配置，默认 60s，可用环境变量覆盖。
+// Bug 史实：原写法 1000 * 60 * 1000 = 60,000,000ms = 1000 分钟 = 16h40m，
+// 导致大数据模式（largeDataMode && !strict）的延后自动保存在会话内永不触发，属 bug 级配置错误。
+// 默认 60000ms 依据：大数据量下快照与草稿 payload 组装/上传开销大，60s 防抖可合并连续编辑。
+// 读取容错：vm/测试沙箱可能未注入 process，此时走 catch 交给默认值兜底；
+// 浏览器构建中 DefinePlugin 会把 process.env.VUE_APP_LARGE_DATA_AUTOSAVE_DELAY_MS 替换为字面量，try/catch 不影响读取。
+const LARGE_DATA_AUTOSAVE_DELAY_MS = (function readLargeDataAutosaveDelayEnv() {
+  try {
+    return Number(process.env.VUE_APP_LARGE_DATA_AUTOSAVE_DELAY_MS)
+  } catch (e) {
+    return 0
+  }
+})() || 60 * 1000 /* 60s */
 // 纯导航命令不会改变工作簿数据，不能进入变更捕获和自动保存队列。
 const NON_MUTATING_SHEET_COMMANDS = new Set([
   'sheet.command.move-selection',
@@ -275,6 +330,30 @@ const NON_MUTATING_SHEET_COMMANDS = new Set([
   'sheet.command.set-worksheet-activate'
 ])
 
+// C4 切片 2：上传分流与服务端导入链常量。<10MB 照旧本地解析（零改动）；≥10MB 的 .xlsx 路由到
+// 服务端导入链（后端仅支持 .xlsx，SOURCE_BYTES 上限 100MB，超限在分流前即拒绝）；.xls 大文件维持拒绝。
+// 预览有界：rows 固定 50（全量消费待后续批次，不得放大）；轮询 2s × 150 次 = 5min 上界，超时结构化报错。
+const SERVER_IMPORT_MIN_BYTES = 10 * 1024 * 1024
+const SERVER_IMPORT_MAX_BYTES = 100 * 1024 * 1024
+const SERVER_IMPORT_PREVIEW_ROWS = 50
+// 只读预览表格最多呈现的列数（超出仅提示，不渲染——避免把不完整预览当完整表）
+const SERVER_PREVIEW_MAX_COLS = 30
+const SERVER_IMPORT_POLL_INTERVAL_MS = 2000
+const SERVER_IMPORT_POLL_MAX_ATTEMPTS = 150
+
+// C4 切片 3：分段进度轮询上界（1s × 300 次 = 5min），进度只映射服务端 actualProgress，绝不定时假增长。
+const BATCH_PROGRESS_POLL_INTERVAL_MS = 1000
+const BATCH_PROGRESS_POLL_MAX_ATTEMPTS = 300
+// effectStatus 终态以服务端为准：SUCCEEDED/FAILED 之外（含未知值）一律继续轮询，客户端不自行判定。
+const BATCH_PROGRESS_TERMINAL_EFFECT_STATUS = ['SUCCEEDED', 'FAILED']
+
+// 预算拒绝 msg 形如 "IMPORT_BUDGET_EXCEEDED: kind 上限 limit，观察值 observed"（import.js 409 封装原文）；
+// 能解析出 kind/limit/observed 则结构化列出，解析不出仅原样展示，绝不吞错、不改写原文。
+function parseImportBudgetRefusal(message) {
+  const m = /IMPORT_BUDGET_EXCEEDED:\s*(.+?)\s*上限\s*([^\s，,]+?)\s*，\s*观察值\s*([^\s，,]+)/.exec(String(message || ''))
+  return m ? { kind: m[1], limit: m[2], observed: m[3] } : null
+}
+
 export default {
   name: 'ApplicationExcel',
   components: { AiChatPanel, DocumentList },
@@ -282,6 +361,10 @@ export default {
     return {
       showSearch: false,
       statusMessage: '请导入Excel文件或点击"新建表格"开始使用',
+      // C4 只读预览（D-C4-01 范围收缩后）：服务端导入不再打开可编辑工作簿，改为自有只读表格
+      // 呈现有界预览——按构造不存在编辑器，因此"不可编辑"不依赖 SDK 的只读/保护能力。
+      serverPreview: null,
+      serverPreviewVisible: false,
       univer: null,
       univerAPI: null,
       hasData: false,
@@ -332,6 +415,7 @@ export default {
       persistProgress: 0,
       persistTitle: '正在保存表格…',
       persistProgressTimer: null,
+      persistNote: '',
       suspendChangeCapture: false,
       historyPreview: false,
       largeDataMode: false,
@@ -372,7 +456,7 @@ export default {
     this.cancelExcelImport()
     clearTimeout(this.autosaveTimer)
     this.autosaveTimer = null
-    clearInterval(this.persistProgressTimer)
+    clearTimeout(this.persistProgressTimer)
     this.persistProgressTimer = null
     this.disposeUniver()
   },
@@ -929,9 +1013,98 @@ export default {
       })
     },
 
+    /**
+     * C4 切片 3：进度只由真实事件驱动——服务端 actualProgress 映射、开始/完成真实锚点；
+     * percentage 传 null 时仅更新状态文案（执行器中途的 stage 百分比不再驱动进度条，绝不伪造中间百分比）。
+     */
     updatePersistProgress(percentage, title) {
-      this.persistProgress = Math.max(this.persistProgress, Math.min(99, Number(percentage) || 0))
+      if (percentage !== null && percentage !== undefined && Number.isFinite(Number(percentage))) {
+        this.persistProgress = Math.min(100, Math.max(0, Math.round(Number(percentage))))
+      }
       if (title) this.persistTitle = title
+    },
+
+    /** 归一化任务描述：兼容既有字符串标题与携带 effectId 的描述对象（runPersistTask 签名保持 (title, executor) 不变）。 */
+    persistTaskDescription(title) {
+      if (title && typeof title === 'object') {
+        return { title: String(title.title || title.text || ''), effectId: title.effectId === undefined || title.effectId === null ? null : String(title.effectId) }
+      }
+      return { title: String(title || ''), effectId: null }
+    },
+
+    /** 服务端批次进度视图 → 遮罩状态消息（展示 totalBatches/persistedCount/effectStatus 与检查点、核实信息）。 */
+    buildBatchStatusMessage(view, extra) {
+      if (!view || typeof view !== 'object') return extra || ''
+      const total = Number(view.totalBatches) || 0
+      const persisted = Number(view.persistedCount) || 0
+      const parts = ['批次 ' + persisted + '/' + total + ' 已物化']
+      const checkpointState = view.checkpoint && view.checkpoint.state
+      if (checkpointState === 'CHECKPOINT_SAVED') parts.push('检查点已保存')
+      else if (checkpointState === 'COMMITTED') parts.push('检查点已提交')
+      parts.push('effectStatus: ' + (view.effectStatus !== undefined && view.effectStatus !== null ? view.effectStatus : 'UNKNOWN'))
+      if (extra) parts.push(extra)
+      return parts.join('，')
+    },
+
+    /** 轮询等待（生产 1s；测试沙箱覆写为立即放行，c4-import-routing 的 waitServerImportPoll 同款模式）。 */
+    waitBatchProgressPoll(ms) {
+      return new Promise(resolve => {
+        this.persistProgressTimer = setTimeout(() => {
+          this.persistProgressTimer = null
+          resolve()
+        }, ms)
+      })
+    },
+
+    /**
+     * C4 切片 3：有界轮询服务端批次进度（1s × 300 次 = 5min）。
+     * 进度只映射服务端 actualProgress；批次 journal=UNKNOWN 仅请求服务端核实（reconcileEffect，transportVersion=2），
+     * 客户端绝不单方面宣布回滚；effectStatus 到服务端终态（SUCCEEDED/FAILED）或有界超时才终结，
+     * 超时报结构化 BATCH_PROGRESS_TIMEOUT，不假完成。
+     * 每步（等待前后、响应后）校验工作区失效语义（sameWorkspace 口径，与既有 workspaceIdentity 字段一致），失效即停止轮询返回 null。
+     */
+    async trackEffectBatchProgress(effectId, startIdentity, isStopped) {
+      const reconciledBatchIndexes = new Set()
+      let lastView = null
+      for (let attempt = 1; attempt <= BATCH_PROGRESS_POLL_MAX_ATTEMPTS; attempt++) {
+        if (isStopped() || !sameWorkspace(this, startIdentity)) return null
+        await this.waitBatchProgressPoll(BATCH_PROGRESS_POLL_INTERVAL_MS)
+        if (isStopped() || !sameWorkspace(this, startIdentity)) return null
+        const view = await getEffectBatches(effectId)
+        if (isStopped() || !sameWorkspace(this, startIdentity)) return null
+        lastView = view
+        let extra = ''
+        // F4（终审 P2）：后端真实形态是 status='UNKNOWN' + journal='CHECKPOINT_SAVED'（journal 只表达
+        // "检查点已保存"的展示语义）。判定必须按 status 契约，journal 继续用于展示，不得据其推断未知态。
+        const isUnknownBatch = batch => {
+          if (!batch) return false
+          const status = String(batch.status === undefined || batch.status === null ? '' : batch.status).toUpperCase()
+          const journal = String(batch.journal === undefined || batch.journal === null ? '' : batch.journal).toUpperCase()
+          return status === 'UNKNOWN' || journal === 'UNKNOWN'
+        }
+        const unknownBatches = ((view && view.batches) || []).filter(batch =>
+          isUnknownBatch(batch) && !reconciledBatchIndexes.has(batch.batchIndex))
+        if (unknownBatches.length) {
+          unknownBatches.forEach(batch => reconciledBatchIndexes.add(batch.batchIndex))
+          // 未知态语义=需服务端核实：只请求 reconcile 并展示核实结果，绝不本地判定回滚。
+          const reconciled = await reconcileEffect(effectId, 2)
+          if (isStopped() || !sameWorkspace(this, startIdentity)) return null
+          lastView = reconciled || view
+          extra = '检测到状态未知批次，已请求服务端核实'
+        }
+        this.updatePersistProgress(
+          lastView ? Math.min(100, Math.max(0, Math.round(Number(lastView.actualProgress) || 0))) : null,
+          this.buildBatchStatusMessage(lastView, extra))
+        const effectStatus = lastView && lastView.effectStatus !== undefined && lastView.effectStatus !== null ? String(lastView.effectStatus) : ''
+        if (effectStatus === 'FAILED') {
+          throw Object.assign(new Error('服务端批次处理失败（effectStatus: FAILED），请核实服务器批次状态后再操作'), { code: 'BATCH_EFFECT_FAILED' })
+        }
+        if (BATCH_PROGRESS_TERMINAL_EFFECT_STATUS.indexOf(effectStatus) >= 0) return lastView
+      }
+      throw Object.assign(new Error('BATCH_PROGRESS_TIMEOUT: 批次进度在 ' +
+        Math.round(BATCH_PROGRESS_POLL_INTERVAL_MS * BATCH_PROGRESS_POLL_MAX_ATTEMPTS / 1000) + ' 秒内未到服务端终态' +
+        '（已轮询 ' + BATCH_PROGRESS_POLL_MAX_ATTEMPTS + ' 次，最后 effectStatus ' +
+        ((lastView && lastView.effectStatus) || '未知') + '）'), { code: 'BATCH_PROGRESS_TIMEOUT' })
     },
 
     runPersistTask(title, executor) {
@@ -939,35 +1112,55 @@ export default {
       this.cancelExcelImport()
       clearTimeout(this.autosaveTimer)
       this.autosaveTimer = null
+      // C4 切片 3：任务描述可携带 effectId；签名保持 (title, executor) 不变。
+      const desc = this.persistTaskDescription(title)
       this.persistBusy = true
-      this.persistProgress = 3
-      this.persistTitle = title
-      clearInterval(this.persistProgressTimer)
-      this.persistProgressTimer = setInterval(() => {
-        if (this.persistProgress < 88) this.persistProgress += this.persistProgress < 45 ? 2 : 1
-      }, 900)
-      const update = (percentage, nextTitle) => this.updatePersistProgress(percentage, nextTitle)
-      return this.nextUiFrame()
-        .then(() => executor(update))
-        .then(result => {
+      this.persistProgress = 5
+      this.persistTitle = desc.title
+      this.persistNote = desc.effectId ? '' : '处理中（无批次计数）'
+      const startIdentity = this.workspaceIdentity()
+      const update = (_percentage, nextTitle) => this.updatePersistProgress(null, nextTitle)
+      let stopped = false
+      const stopTracking = () => { stopped = true }
+      const execution = this.nextUiFrame().then(() => executor(update))
+      execution.catch(stopTracking)
+      const tracking = desc.effectId
+        ? this.trackEffectBatchProgress(desc.effectId, startIdentity, () => stopped)
+        : Promise.resolve(null)
+      // F1（终审 P1）：查询失败 ≠ 执行终止。旧实现用 Promise.all，进度查询一失败就整体 reject，
+      // finally 在 350ms 后释放 persistBusy，而执行器仍在跑（EXECUTOR_RUNNING=true / PERSIST_BUSY=false），
+      // 期间可再发起一次保存。改为"两边都收敛后再判定"：执行器未收敛时保护必须保持。
+      const settle = promise => promise.then(
+        value => ({ ok: true, value }),
+        error => ({ ok: false, error })
+      )
+      return Promise.all([settle(execution), settle(tracking)])
+        .then(([execResult, trackResult]) => {
+          const error = !execResult.ok ? execResult.error : (!trackResult.ok ? trackResult.error : null)
+          if (error) {
+            stopTracking()
+            this.persistTitle = desc.title.indexOf('提交') >= 0
+              ? '提交失败'
+              : (desc.title.indexOf('打开') >= 0 || desc.title.indexOf('切换') >= 0 ? '文件打开失败' : '保存失败')
+            this.persistNote = error && error.code ? '错误码：' + error.code : ''
+            throw error
+          }
+          // 完成真实锚点：任务真实完成（effectId 任务还须批次到达服务端终态）后才置 100。
           this.persistProgress = 100
-          this.persistTitle = title.indexOf('提交') >= 0
+          this.persistTitle = desc.title.indexOf('提交') >= 0
             ? '提交完成'
-            : (title.indexOf('打开') >= 0 || title.indexOf('切换') >= 0 ? '文件打开完成' : '保存完成')
-          return result
-        })
-        .catch(error => {
-          this.persistTitle = title.indexOf('提交') >= 0
-            ? '提交失败'
-            : (title.indexOf('打开') >= 0 || title.indexOf('切换') >= 0 ? '文件打开失败' : '保存失败')
-          throw error
+            : (desc.title.indexOf('打开') >= 0 || desc.title.indexOf('切换') >= 0 ? '文件打开完成' : '保存完成')
+          this.persistNote = ''
+          return execResult.value
         })
         .finally(() => {
-          clearInterval(this.persistProgressTimer)
+          stopTracking()
+          clearTimeout(this.persistProgressTimer)
           this.persistProgressTimer = null
           setTimeout(() => {
             this.persistBusy = false
             this.persistProgress = 0
+            this.persistNote = ''
           }, 350)
         })
     },
@@ -1138,7 +1331,14 @@ export default {
       }
       const isLt10M = file.size / 1024 / 1024 < 10
       if (!isLt10M) {
-        this.$modal.msgError('文件大小不能超过 10MB')
+        // C4 切片 2 分流：≥10MB 的 .xlsx 不再拒绝，放行并路由到服务端导入链；100MB 为后端
+        // SOURCE_BYTES 上限，超限在分流前即拒绝；.xls 大文件维持拒绝（服务端仅支持 .xlsx）。
+        if (file.size > SERVER_IMPORT_MAX_BYTES) {
+          this.$modal.msgError('文件大小不能超过 100MB（服务端导入上限）')
+          return false
+        }
+        if (this.isServerLaneFile(file)) return true
+        this.$modal.msgError('大文件请另存为 .xlsx 后导入（服务端仅支持 .xlsx）')
         return false
       }
       return true
@@ -1155,7 +1355,8 @@ export default {
       if (!this.beforeUpload(file)) return null
       this.cancelExcelImport()
       const context = { generation: this.excelImportGeneration, identity: this.workspaceIdentity(),
-        baseline: this.excelImportBaseline(), fingerprint: JSON.stringify(this.getSnapshot()), reader: null }
+        baseline: this.excelImportBaseline(), fingerprint: JSON.stringify(this.getSnapshot()), reader: null,
+        serverLane: this.isServerLaneFile(file) }
       this.pendingExcelImport = context
       this.statusMessage = '正在解析 Excel 文件...'
       return context
@@ -1194,6 +1395,8 @@ export default {
     },
 
     importExcelWithXLSX(file) {
+      // C4 切片 2 分流：≥10MB 的 .xlsx 交服务端导入链，本地解析通道保持零改动。
+      if (this.isServerLaneFile(file)) return this.importExcelViaServer(file)
       const context = this.beginExcelImport(file)
       if (!context) return
       try {
@@ -1268,10 +1471,170 @@ export default {
       this.currentDocumentType = 'imported'
       this.currentDocumentVersion = null
       this.resetVersionState()
-      this.statusMessage = fallback ? 'Excel 文件导入成功（备用方案）' : 'Excel 文件导入成功'
+      // C4 切片 2：服务端分道的结果工作簿只含前 50 行预览，状态消息必须提示有界（本地分道消息零改动）。
+      this.statusMessage = context && context.serverLane
+        ? '服务端导入成功（预览有界：仅前 50 行，全量消费待后续批次）'
+        : (fallback ? 'Excel 文件导入成功（备用方案）' : 'Excel 文件导入成功')
       this.$modal.msgSuccess('导入成功')
       if (!this.largeDataMode) this.saveCurrentWorkbook(false)
-      else this.statusMessage = 'Excel 导入成功，已自动启用大数据模式；请点击“保存”完成首次保存'
+      else if (!context || !context.serverLane) this.statusMessage = 'Excel 导入成功，已自动启用大数据模式；请点击“保存”完成首次保存'
+    },
+
+    // ================= C4 切片 2：服务端导入链（≥10MB .xlsx 分流） =================
+    // 链路：createImportJob（requestId 幂等键）→ 轮询 getImportJob（2s × 150 次 = 5min 上界，
+    // 每步校验 isExcelImportCurrent）→ SUCCEEDED 后 previewImport(jobId, sourceContentHash, 50)
+    //（有界预览，rows 固定 50 不得放大）→ 重放预览行构建 workbook 数据 → 经现有导入结果通道
+    // completeExcelImport 建新档（与本地解析同一 loadUniverWorkbook/备份/失效语义，不绕过）。
+    // 结果工作簿只含预览行，绝不把整本源保存进工作簿；FAILED/预算拒绝/超时均结构化展示 msg 原文，不吞错。
+
+    /** 服务端分道判定：≥10MB 且 .xlsx（.xls 大文件维持拒绝，服务端仅支持 .xlsx）。 */
+    isServerLaneFile(file) {
+      return Boolean(file) && Number(file.size) >= SERVER_IMPORT_MIN_BYTES && /\.xlsx$/i.test(String(file.name || ''))
+    },
+
+    /** requestId 幂等键：c3- 前缀 + crypto.randomUUID，非安全上下文/旧浏览器降级随机串。 */
+    genRequestId() {
+      try {
+        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return 'c3-' + crypto.randomUUID()
+      } catch (e) { /* 降级 */ }
+      return 'c3-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10) + '-' + Math.random().toString(36).slice(2, 10)
+    },
+
+    /** 轮询等待（生产 2s；测试沙箱覆写为立即放行）。 */
+    waitServerImportPoll(ms) {
+      return new Promise(resolve => setTimeout(resolve, ms))
+    },
+
+    async importExcelViaServer(file) {
+      const context = this.beginExcelImport(file)
+      if (!context) return
+      try {
+        this.statusMessage = '正在创建服务端导入任务...'
+        const created = await createImportJob(file, this.genRequestId())
+        if (!this.isExcelImportCurrent(context)) { this.expireExcelImport(context); return }
+        const jobId = created && created.jobId !== undefined && created.jobId !== null ? String(created.jobId)
+          : (created && created.id !== undefined && created.id !== null ? String(created.id) : '')
+        // 字段契约（同 C3 验收页）：创建/查询响应字段名 sourceContentHash，预览查询参数名 sourceHash，两者同值。
+        const sourceHash = created && created.sourceContentHash !== undefined && created.sourceContentHash !== null
+          ? String(created.sourceContentHash)
+          : (created && created.sourceHash !== undefined && created.sourceHash !== null ? String(created.sourceHash) : '')
+        if (!jobId || !sourceHash) throw new Error('服务端导入任务创建返回缺少 jobId/sourceContentHash')
+        this.statusMessage = '服务端正在解析文件（任务 ' + jobId + '）...'
+        const job = await this.pollServerImportJob(jobId, context)
+        if (!job) return // 工作区已失效：轮询内部已 expireExcelImport，链路取消
+        this.statusMessage = '正在获取服务端导入预览（前 ' + SERVER_IMPORT_PREVIEW_ROWS + ' 行）...'
+        const preview = await previewImport(jobId, sourceHash, SERVER_IMPORT_PREVIEW_ROWS)
+        if (!this.isExcelImportCurrent(context)) { this.expireExcelImport(context); return }
+        // C4 只读预览（D-C4-01 范围收缩）：不再把预览重放成可编辑工作簿，改为自有只读表格。
+        // 理由（实证见 docs/acceptance/2026-11-09-D-C4-01-Spike报告-r2.md）：
+        //   · UI 栈下 cellData 的 f 不注册引擎 → 可编辑工作簿里的公式永远不重算（陈旧值）；
+        //   · 无提交前否决点、stopCalculation 不能真正暂停、SDK 无只读/保护写 API；
+        //   · 因此"可编辑 + 公式正确"在本批不可保障，先交付真正只读的有界预览。
+        this.openServerReadOnlyPreview(preview, file, jobId)
+      } catch (error) {
+        this.showServerImportError(context, error)
+      }
+    },
+
+    /** 轮询至 SUCCEEDED/FAILED；每步（等待前后、响应后）校验 isExcelImportCurrent，失效即取消返回 null。 */
+    async pollServerImportJob(jobId, context) {
+      let lastStatus = ''
+      for (let attempt = 1; attempt <= SERVER_IMPORT_POLL_MAX_ATTEMPTS; attempt++) {
+        if (!this.isExcelImportCurrent(context)) { this.expireExcelImport(context); return null }
+        await this.waitServerImportPoll(SERVER_IMPORT_POLL_INTERVAL_MS)
+        if (!this.isExcelImportCurrent(context)) { this.expireExcelImport(context); return null }
+        const job = await getImportJob(jobId)
+        if (!this.isExcelImportCurrent(context)) { this.expireExcelImport(context); return null }
+        lastStatus = job && job.status !== undefined && job.status !== null ? String(job.status) : ''
+        if (lastStatus === 'SUCCEEDED') return job
+        if (lastStatus === 'FAILED') throw this.buildServerImportFailureError(job)
+      }
+      throw Object.assign(new Error('IMPORT_POLL_TIMEOUT: 服务端导入任务在 ' +
+        Math.round(SERVER_IMPORT_POLL_INTERVAL_MS * SERVER_IMPORT_POLL_MAX_ATTEMPTS / 1000) + ' 秒内未完成' +
+        '（已轮询 ' + SERVER_IMPORT_POLL_MAX_ATTEMPTS + ' 次，最后状态 ' + (lastStatus || '未知') + '）'), { code: 'IMPORT_POLL_TIMEOUT' })
+    },
+
+    /** FAILED 任务失败原因提取：优先取服务端返回的失败原因字段，无则给结构化兜底描述。 */
+    buildServerImportFailureError(job) {
+      const reason = job && typeof job === 'object'
+        ? [job.failReason, job.errorMessage, job.failMessage, job.reason, job.msg, job.message]
+          .find(v => v !== undefined && v !== null && String(v).length)
+        : null
+      return new Error(String(reason || '服务端导入任务失败（status=FAILED，未返回失败原因）'))
+    },
+
+    /**
+     * 由有界预览行构建 workbook 数据（行数=预览行数，绝不按整本源建）：
+     * 口径同 C3 重放——布尔 JSON true/false → SDK 1/0；t=2 且 typeof v==='string' 的保精度字面量
+     * 走文本通道 t=1（数字通道会把字符串物化成 Number，29 位字面量在重放即损）；f 原样保留
+     * （与本地转换器同口径，缺 = 补 =）。
+     */
+    // C4 只读预览：把有界预览整理成自有只读表格的数据（不建文档、不写工作簿、不注册公式）。
+    // 边界（写入 UI 与状态消息）：只展示服务端返回的前 N 行；不提供编辑、保存、公式重算；
+    // 超出预览范围的行/列一律不呈现，避免把不完整数据当成完整工作簿。
+    // 只读预览单元格文本：字符串原样（保精度字面量逐字符可见），数字用 String() 全精度，
+    // 布尔/空值明确标注——不做任何数值格式化或截断。
+    previewCellText(cell) {
+      if (!cell) return ''
+      if (cell.f) return String(cell.f) + '  [源缓存 ' + String(cell.v) + ']'
+      if (typeof cell.v === 'string') return "'" + cell.v + "'"
+      if (cell.v === null || cell.v === undefined) return '(空)'
+      return String(cell.v)
+    },
+    openServerReadOnlyPreview(preview, file, jobId) {
+      const records = preview && Array.isArray(preview.rows) ? preview.rows : []
+      const colSet = new Set()
+      const rows = records.map(record => {
+        const cells = record.cells || {}
+        Object.keys(cells).forEach(k => colSet.add(Number(k)))
+        return { sheetId: record.sheetId, rowIndex: record.rowIndex, cells }
+      })
+      const allCols = [...colSet].filter(n => Number.isFinite(n)).sort((a, b) => a - b)
+      const cols = allCols.slice(0, SERVER_PREVIEW_MAX_COLS)
+      const cellCount = records.reduce((n, r) => n + Object.keys(r.cells || {}).length, 0)
+      this.serverPreview = {
+        jobId: jobId || null,
+        fileName: (file && file.name) || '导入文件',
+        returnedRows: preview && preview.returnedRows !== undefined ? preview.returnedRows : rows.length,
+        totalRowCount: preview && preview.totalRowCount !== undefined ? preview.totalRowCount : null,
+        requestedRows: preview && preview.requestedRows !== undefined ? preview.requestedRows : SERVER_IMPORT_PREVIEW_ROWS,
+        limited: preview ? preview.limited !== false : true,
+        note: (preview && preview.note) || '',
+        cols,
+        colCountTotal: allCols.length,
+        colTruncated: allCols.length > cols.length,
+        rowCount: rows.length,
+        cellCount,
+        rows
+      }
+      this.serverPreviewVisible = true
+      // 结果工作簿/预览不得保存成整本源：这里根本不产生工作簿，仅呈现服务端有界预览。
+      this.cancelExcelImport()
+      this.statusMessage = '只读预览已生成：' +
+        (this.serverPreview.returnedRows || rows.length) + ' 行' +
+        (this.serverPreview.totalRowCount ? '（源共 ' + this.serverPreview.totalRowCount + ' 行）' : '') +
+        '，不提供编辑、保存与公式重算'
+    },
+    showServerImportError(context, error) {
+      if (!this.isExcelImportCurrent(context)) { this.expireExcelImport(context); return }
+      this.cancelExcelImport()
+      this.statusMessage = '服务端导入失败：' + this.describeServerImportError(error)
+      this.$modal.msgError(this.statusMessage)
+    },
+
+    describeServerImportError(error) {
+      const original = String((error && (error.message || error.msg)) || error || '')
+      const code = error && error.code !== undefined && error.code !== null ? String(error.code) : ''
+      const parts = []
+      const budget = parseImportBudgetRefusal(original)
+      if (budget) parts.push('类型 ' + budget.kind + ' / 上限 ' + budget.limit + ' / 观察值 ' + budget.observed)
+      else {
+        const head = /^([A-Z][A-Z0-9_]{3,})\s*:/.exec(original)
+        if (head) parts.push(head[1])
+      }
+      if (code) parts.push('code=' + code)
+      parts.push('msg 原文：' + original)
+      return parts.join('；')
     },
 
     /** 转换 LuckyExcel 数据为 Univer 数据格式 */
@@ -1782,7 +2145,7 @@ export default {
         this.autosaveTimer = setTimeout(() => {
           this.autosaveTimer = null
           this.performAutosaveWorkingState(false)
-        }, LARGE_DATA_AUTOSAVE_DELAY)
+        }, LARGE_DATA_AUTOSAVE_DELAY_MS)
         return Promise.resolve()
       }
       clearTimeout(this.autosaveTimer)

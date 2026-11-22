@@ -21,3 +21,6 @@ export const agentCapabilities = () => agentRequest('/capabilities', null, 'get'
 export const agentWorkspace = id => agentRequest('/workspace/' + id, null, 'get')
 export const activeAgent = id => agentRequest('/runs/active?workbookId=' + encodeURIComponent(id), null, 'get')
 export const getAgent = id => agentRequest('/runs/' + id, null, 'get')
+// C4 切片 3：C2 批次进度查询面（BatchWriteController，前缀 /ai/agent）。
+export const getEffectBatches = effectId => agentRequest('/effects/' + encodeURIComponent(effectId) + '/batches', null, 'get')
+export const reconcileEffect = (effectId, transportVersion) => agentRequest('/effects/' + encodeURIComponent(effectId) + '/reconcile', { transportVersion }, 'post')

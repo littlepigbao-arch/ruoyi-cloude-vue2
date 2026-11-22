@@ -7,6 +7,7 @@ vm.runInNewContext(babel.transformSync(fs.readFileSync(file,'utf8').match(/<scri
   if(name==='../change-capture')return{createOperationId:()=> 'stable-result-request'}
   if(name==='../controlled-write-executor')return{classifyAiActions:()=> 'controlled-values',createOrResolveControlledRun:async(kind,request,send)=>send('/controlled-writes',request)}
   if(name==='./ReadDisplayResult.vue')return{}
+  if(name==='@/api/ai/dataset')return{}
   throw Error(name)
 }})
 const component=moduleObject.exports.default,selection={sourceRunId:'read-run',resultRef:'artifact',sourceRevision:'rev',dataDigest:'data',lineageDigest:'lineage'}
