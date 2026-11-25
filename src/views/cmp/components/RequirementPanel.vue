@@ -197,6 +197,7 @@
         :property-label="selectedItem ? selectedItem.labelZh : ''"
         :section-tree="sectionTreeWithBlocks"
         :content-usage="contentUsage"
+        :property-labels="propertyLabels"
         :result-identity="structureIdentity"
         :preview-handler="previewViaDialog"
         :get-preview-asset="getDialogPreviewAsset"
@@ -495,6 +496,15 @@ export default {
     /** 占用索引（仅辅助灰显；最终以服务端锁内校验为准）。 */
     usageIndex () {
       return buildUsageIndex(this.contentUsage)
+    },
+    propertyLabels () {
+      const labels = Object.create(null)
+      for (const group of this.groupsView) {
+        for (const item of group.items || []) {
+          labels[item.propertyId] = item.labelZh
+        }
+      }
+      return labels
     },
     usageUsable () {
       return isUsageUsable(this.contentUsage)

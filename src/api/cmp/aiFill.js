@@ -32,7 +32,7 @@ const AI_FILL_REASON_LABEL = Object.freeze({
   NO_TITLE_MATCH: '无匹配标题',
   // CMP 查证
   EMPTY_SECTION: '章节无可取内容',
-  CONTENT_CONFLICT: '内容已被占用',
+  CONTENT_CONFLICT: '内容冲突',
   NO_AI_DECISION: 'AI 未给出结论',
   MALFORMED_COMBINATION: 'AI 结论字段不规范',
   MALFORMED_DECISION: 'AI 结论格式非法',

@@ -33,7 +33,7 @@
                 size="mini"
                 :disabled="!canStart"
                 @click="startParse"
-              >开始解析</el-button>
+              >{{ canRetryParse ? '重新解析' : '开始解析' }}</el-button>
               <el-button
                 type="warning"
                 size="mini"
@@ -91,7 +91,7 @@
           <template v-if="resultAvailableNow">
             <el-alert v-if="structureLoadError" :title="structureLoadError" type="error" :closable="false" show-icon class="cmp-inline-alert" />
             <div v-loading="structureLoading" class="cmp-structure">
-              <div class="cmp-outline">
+              <div class="cmp-outline" role="region" aria-label="章节目录" tabindex="0">
                 <el-tree
                   ref="outlineTree"
                   :data="sectionTree"
@@ -103,7 +103,7 @@
                   @node-click="onSectionClick"
                 />
               </div>
-              <div class="cmp-blocks">
+              <div ref="resultBlocks" class="cmp-blocks" role="region" aria-label="解析正文" tabindex="0">
                 <template v-if="currentSection">
                   <div class="cmp-section-title">{{ currentSectionLabel }}</div>
                   <el-alert
@@ -217,6 +217,7 @@ import { createAssetQueue, createCmpLoader, ASSET_KIND } from '@/api/cmp/assetQu
 import { createIdempotencyKeySession } from '@/api/cmp/payload'
 import { appendPageFragment } from '@/api/cmp/range'
 import { identityFromStructure } from '@/api/cmp/requirements'
+import { projectSectionTree, resolveSectionSelection } from '@/api/cmp/sectionProjection'
 import RequirementPanel from './components/RequirementPanel'
 import ParseWarnings from './components/ParseWarnings'
 
@@ -276,6 +277,11 @@ export default {
     },
     canStart() {
       return canStartParse(this.latestJob, this.jobActionInFlight)
+    },
+    canRetryParse() {
+      const job = this.latestJob
+      return !!job && job.syncState === 'SYNCED' &&
+        (job.nativeState === 'FAILED' || job.nativeState === 'CANCELLED')
     },
     canCancelJob() {
       return canCancel(this.latestJob, this.jobActionInFlight)
@@ -382,7 +388,8 @@ export default {
       if (!s) return []
       const byId = new Map(this.blocks.map(b => [b.blockId, b]))
       const list = []
-      for (const bid of (s.directBlockIds || [])) {
+      const selection = resolveSectionSelection(projectSectionTree(this.sectionTree), [s.sectionId], true)
+      for (const bid of selection.blockIds) {
         const b = byId.get(bid)
         if (b) list.push(b)
       }
@@ -398,6 +405,8 @@ export default {
     // 切章时要**先撤销旧章节尚未发出的排队项**：否则它们会在槽位释放时抢在
     // 当前章节的图片之前发出（复核 .crp11 P1）。
     currentSectionId(now, before) {
+      const resultBlocks = this.$refs.resultBlocks
+      if (resultBlocks) resultBlocks.scrollTop = 0
       this.revokeSectionAssets(before)
       this.ensureSectionImages()
     }
@@ -454,8 +463,7 @@ export default {
         if (res.ok) {
           this.document = res.data.document || null
           this.latestJob = res.data.latestJob || null
-          // R2-1：已有任务时复用服务端保存的幂等键，后续"开始解析/核对"沿用同一键，
-          // 使服务端能走同键同体恢复（补回 pythonJobId），而不是新建第二条记录。
+          // 保存当前任务的键，身份未确认时用它恢复；终态重跑由 startParse 换键。
           if (this.latestJob && this.latestJob.idempotencyKey) {
             this.idemSession.adopt(this.latestJob.idempotencyKey)
           }
@@ -586,6 +594,11 @@ export default {
       this.jobError = ''
       const recovering = this.needsIdentityRecovery()
       try {
+        if (this.canRetryParse && this.idemSession.peek() === this.latestJob.idempotencyKey) {
+          // 已确认终态才发起新任务。若新提交超时，旧任务仍显示失败，
+          // 但本会话已换过键，下一次点击继续用上次新提交的键核对。
+          this.idemSession = createIdempotencyKeySession()
+        }
         // 身份未确认时同一调用即"用原键核对"（键已在 loadDocument 中 adopt），
         // 不会产生新记录；成功后 latestJob 会带上 pythonJobId 并转 SYNCED。
         const res = await cmpApi.createParseJob(this.documentId, this.idemSession.getKey())
@@ -851,12 +864,18 @@ export default {
 .cmp-muted { color: #909399; font-size: 12px; }
 .cmp-inline-alert { margin-top: 8px; }
 .cmp-structure { display: flex; gap: 12px; min-height: 240px; }
-.cmp-outline { flex: 0 0 300px; border-right: 1px solid #ebeef5; padding-right: 8px; }
-.cmp-blocks { flex: 1 1 auto; min-width: 0; }
-.cmp-section-title { font-weight: 600; margin-bottom: 8px; }
+.cmp-outline, .cmp-blocks {
+  min-width: 0;
+  max-height: 55vh;
+  max-height: clamp(240px, 55vh, 640px);
+  overflow: auto;
+}
+.cmp-outline { flex: 0 0 34%; max-width: 300px; border-right: 1px solid #ebeef5; padding-right: 8px; }
+.cmp-blocks { flex: 1 1 0; }
+.cmp-section-title { font-weight: 600; margin-bottom: 8px; overflow-wrap: anywhere; }
 .cmp-block { border: 1px solid #ebeef5; border-radius: 4px; padding: 8px; margin-bottom: 8px; }
 .cmp-block-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
-.cmp-text { margin: 4px 0; white-space: pre-wrap; }
+.cmp-text { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .cmp-table { margin-top: 4px; }
 .cmp-image img { max-width: 100%; border: 1px solid #ebeef5; }
 .cmp-source-dialog ::v-deep .el-dialog.is-fullscreen {
@@ -883,4 +902,20 @@ export default {
 .cmp-value-item { border-bottom: 1px dashed #ebeef5; padding: 6px 0; }
 .cmp-source-chip { font-size: 12px; color: #606266; background: #f4f4f5; border-radius: 3px; padding: 1px 6px; }
 .cmp-saved-item { padding: 4px 0; border-bottom: 1px dashed #ebeef5; }
+@media (max-width: 1200px) {
+  .cmp-detail-body { display: block; }
+  .cmp-side { width: auto; }
+}
+@media (max-width: 640px) {
+  .cmp-structure { flex-direction: column; }
+  .cmp-outline {
+    flex: none;
+    max-width: none;
+    max-height: 30vh;
+    border-right: 0;
+    border-bottom: 1px solid #ebeef5;
+    padding: 0 0 8px;
+  }
+  .cmp-blocks { flex: auto; }
+}
 </style>

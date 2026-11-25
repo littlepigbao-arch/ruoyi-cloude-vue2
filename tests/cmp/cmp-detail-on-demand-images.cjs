@@ -128,6 +128,26 @@ test('结构加载完成后不拉取任何资产（未选章节）', async () =>
   assert.deepStrictEqual(assetCalls, [], '未选章节时不应有资产请求，实际：' + JSON.stringify(assetCalls))
 })
 
+test('点击空直属父章节展示所有后代内容，重复块只显示一次', () => {
+  const vm = makeVm()
+  vm.structure = {
+    sections: [
+      { sectionId: 'P', parentId: null, directBlockIds: [] },
+      { sectionId: 'C', parentId: 'P', directBlockIds: ['B1'] },
+      { sectionId: 'G', parentId: 'C', directBlockIds: ['B1', 'B2'] },
+      { sectionId: 'OTHER', parentId: null, directBlockIds: ['B3'] }
+    ],
+    blocks: [
+      { blockId: 'B2', order: 2, type: 'text' },
+      { blockId: 'B1', order: 1, type: 'text' },
+      { blockId: 'B3', order: 3, type: 'text' }
+    ]
+  }
+  vm.currentSectionId = 'P'
+  assert.deepStrictEqual(vm.currentBlocks.map(block => block.blockId), ['B1', 'B2'])
+  vm.$destroy()
+})
+
 test('选章节1 只请求 A1', async () => {
   assetCalls.length = 0
   const vm = makeVm()

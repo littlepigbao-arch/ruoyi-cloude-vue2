@@ -153,7 +153,7 @@ test('来源回查字段与原因文案分层', function () {
   assert.deepStrictEqual(filled.sectionPages, [4])
   assert.strictEqual(filled.reasonLabel, '标题明确匹配')
   const conflict = flat[3]
-  assert.strictEqual(conflict.reasonLabel, '内容已被占用')
+  assert.strictEqual(conflict.reasonLabel, '内容冲突')
   assert.strictEqual(conflict.reasonLayer, 'CMP_VERIFIED')
 })
 

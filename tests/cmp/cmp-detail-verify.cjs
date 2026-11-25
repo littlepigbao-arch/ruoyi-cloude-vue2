@@ -16,6 +16,7 @@ const ROOT = path.resolve(__dirname, '../..')
 const Vue = require(path.join(ROOT, 'node_modules/vue/dist/vue.common.dev.js'))
 const SFC = fs.readFileSync(path.resolve(ROOT, 'src/views/cmp/detail.vue'), 'utf8')
 const js = require(path.resolve(ROOT, 'src/api/cmp/jobStatus'))
+const { createIdempotencyKeySession } = require(path.resolve(ROOT, 'src/api/cmp/payload'))
 
 let passed = 0
 let failures = 0
@@ -67,6 +68,7 @@ function loadOptions () {
     if (spec === '@/api/cmp/payload') return require(path.resolve(ROOT, 'src/api/cmp/payload'))
     if (spec === '@/api/cmp/range') return require(path.resolve(ROOT, 'src/api/cmp/range'))
     if (spec === '@/api/cmp/requirements') return require(path.resolve(ROOT, 'src/api/cmp/requirements'))
+    if (spec === '@/api/cmp/sectionProjection') return require(path.resolve(ROOT, 'src/api/cmp/sectionProjection'))
     if (spec === '@/api/cmp/jobStatus') return js
     if (spec === '@/api/cmp/flightCoalesce') return require(path.resolve(ROOT, 'src/api/cmp/flightCoalesce'))
     if (spec === '@/api/cmp/assetQueue') return require(path.resolve(ROOT, 'src/api/cmp/assetQueue'))
@@ -128,6 +130,46 @@ function reset () {
 }
 
 ;(async () => {
+  await test('解析失败后换新键，提交超时后重试复用同一个新键', async function () {
+    const vm = makeVm({ cmpJobId: 'J', idempotencyKey: 'failed-job-key', nativeState: 'FAILED', syncState: 'SYNCED' })
+    vm.idemSession = createIdempotencyKeySession()
+    vm.idemSession.adopt(vm.latestJob.idempotencyKey)
+    const keys = []
+    const original = cmpApi.createParseJob
+    cmpApi.createParseJob = async (documentId, key) => {
+      assert.strictEqual(documentId, 'D')
+      keys.push(key)
+      throw new Error('响应超时')
+    }
+    try {
+      assert.strictEqual(vm.canRetryParse, true)
+      await vm.startParse()
+      await vm.startParse()
+      assert.strictEqual(keys.length, 2)
+      assert.notStrictEqual(keys[0], 'failed-job-key')
+      assert.strictEqual(keys[1], keys[0])
+    } finally {
+      cmpApi.createParseJob = original
+    }
+  })
+  await test('身份待核对的失败摘要仍使用服务端原键', async function () {
+    const vm = makeVm({ cmpJobId: 'J', idempotencyKey: 'unknown-job-key', nativeState: 'FAILED', syncState: 'UNKNOWN' })
+    vm.idemSession = createIdempotencyKeySession()
+    vm.idemSession.adopt(vm.latestJob.idempotencyKey)
+    const keys = []
+    const original = cmpApi.createParseJob
+    cmpApi.createParseJob = async (documentId, key) => {
+      keys.push(key)
+      return { ok: false, kind: 'CONFLICT' }
+    }
+    try {
+      assert.strictEqual(vm.canRetryParse, false)
+      await vm.startParse()
+      assert.deepStrictEqual(keys, ['unknown-job-key'])
+    } finally {
+      cmpApi.createParseJob = original
+    }
+  })
   await test('详情：同一身份只发起一次 full（在途去重）', async function () {
     reset()
     let release

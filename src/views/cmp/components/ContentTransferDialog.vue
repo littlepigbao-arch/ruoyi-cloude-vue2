@@ -39,6 +39,9 @@
         <el-checkbox v-model="includeDescendants" size="mini" class="cmp-transfer-desc">
           加入时包含子章节（显式开启，默认不级联）
         </el-checkbox>
+        <p v-if="pickedOwners.length" class="cmp-muted">
+          所选内容已被使用：{{ pickedOwners.join('、') }}
+        </p>
         <el-tree
           ref="pickTree"
           :data="treeData"
@@ -175,6 +178,7 @@ export default {
     documentId: { type: String, required: true },
     propertyId: { type: String, default: '' },
     propertyLabel: { type: String, default: '' },
+    propertyLabels: { type: Object, default: () => ({}) },
     sectionTree: { type: Array, default: function () { return [] } },
     contentUsage: { type: Object, default: null },
     resultIdentity: { type: Object, default: null },
@@ -268,6 +272,18 @@ export default {
     pickedEffective () {
       if (!this.pickedNode) return null
       return resolveSectionSelection(this.treeData, [this.pickedNode.id], this.includeDescendants)
+    },
+    pickedOwners () {
+      const owners = new Set()
+      for (const id of this.pickedEffective ? this.pickedEffective.blockIds : []) {
+        const usage = this.usageIndex[id]
+        if (!usage) continue
+        for (const pid of usage.propertyIds) owners.add(pid)
+      }
+      return Array.from(owners, pid => {
+        const title = this.propertyLabels[pid]
+        return title ? title + ' [' + pid + ']' : pid
+      })
     },
     canAdd () {
       const node = this.pickedNode
