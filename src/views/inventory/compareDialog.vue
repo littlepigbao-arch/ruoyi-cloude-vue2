@@ -11,9 +11,8 @@
     <el-form ref="form" :model="session" label-width="92px" :disabled="locked" class="compare-form">
       <el-form-item label="清册类型" prop="type" :rules="typeRules">
         <el-radio-group v-model="session.type" @change="onInputChanged">
-          <el-radio :label="'module'">设计模块（附件 1）</el-radio>
+          <el-radio v-for="item in TYPES" :key="item.value" :label="item.value">{{ item.label }}</el-radio>
         </el-radio-group>
-        <div class="tip">机载设备、机载软件在对应规则验收后开放</div>
       </el-form-item>
 
       <el-form-item label="上一版清册" prop="previous" :rules="previousRules">
@@ -63,14 +62,17 @@
         <span class="label">任务状态</span>
         <el-tag size="small" :type="statusType(session.status)">{{ statusText(session.status) }}</el-tag>
         <span v-if="session.phase" class="phase">{{ session.phase }}</span>
+        <!-- 服务端认定的清册类型：与所选类型对照，避免类型选错却看不出来 -->
+        <el-tag v-if="session.typeLabel" size="small" type="info">清册类型 {{ session.typeLabel }}</el-tag>
         <span class="id" :title="session.comparisonId">任务标识 {{ session.comparisonId }}</span>
       </div>
 
       <template v-if="session.status === 'succeeded' && session.counts">
-        <div class="counts">
+        <!-- 差异卡文案随类型变化；零组件另有第 4 张“数量变化”卡（quantity 不参与无差异判定） -->
+        <div class="counts" :class="{ 'counts-four': showQuantity }">
           <div class="count">
             <span class="number">{{ session.counts.difference || 0 }}</span>
-            <span class="caption">换版或换号</span>
+            <span class="caption">{{ differenceCaption }}</span>
           </div>
           <div class="count">
             <span class="number">{{ session.counts.only_previous || 0 }}</span>
@@ -79,6 +81,10 @@
           <div class="count">
             <span class="number">{{ session.counts.only_current || 0 }}</span>
             <span class="caption">仅本次存在</span>
+          </div>
+          <div v-if="showQuantity" class="count">
+            <span class="number">{{ session.counts.quantity || 0 }}</span>
+            <span class="caption">数量变化</span>
           </div>
         </div>
         <el-alert v-if="noDifference" class="block" type="success" :closable="false" show-icon title="无差异" />
@@ -124,6 +130,23 @@ import { checkFile, errorText, FAILED_STAGE, statusText, statusType } from '@/ap
 
 const LIMITS = { comparisonFile: 64 * 1024 * 1024 }
 
+// 清册类型：后端已开放四种（设计模块 / 机载设备 / 机载软件 / 零组件），value 即 comparison_type
+const COMPARISON_TYPES = [
+  { value: 'module', label: '设计模块（附件 1）' },
+  { value: 'device', label: '机载设备（附件 2）' },
+  { value: 'software', label: '机载软件（附件 3）' },
+  { value: 'component', label: '零组件（附件 4）' }
+]
+
+// 差异卡文案：设计模块含换号，设备/软件只统计换版，
+// 零组件的 difference = 换版 + 数量变化 + 双变化行，纯数量变化时也会非零
+const DIFFERENCE_CAPTION = {
+  module: '换版或换号',
+  device: '换版',
+  software: '换版',
+  component: '换版或数量变化'
+}
+
 export default {
   name: 'InventoryCompareDialog',
   components: { FilePicker },
@@ -135,6 +158,7 @@ export default {
   data () {
     return {
       LIMITS,
+      TYPES: COMPARISON_TYPES,
       download: null,
       submittingFlag: false,
       // 窗口是否仍显示着：卸载/关闭后，在途请求的结果一律不再生效
@@ -159,6 +183,17 @@ export default {
     noDifference () {
       const counts = this.session.counts || {}
       return !counts.difference && !counts.only_previous && !counts.only_current
+    },
+    // 服务端回了 type 用服务端的，未回时退回所选类型（老响应没有 type 字段）
+    effectiveType () {
+      return this.session.actualType || this.session.type
+    },
+    differenceCaption () {
+      return DIFFERENCE_CAPTION[this.effectiveType] || '换版或换号'
+    },
+    // 零组件才有数量比较：额外显示第 4 张“数量变化”卡
+    showQuantity () {
+      return this.effectiveType === 'component'
     },
     failedHint () {
       const stage = (this.session.error || {}).stage
@@ -211,7 +246,16 @@ export default {
       if (this.isFinal) {
         this.session.idempotency.renew()
         Object.assign(this.session, {
-          comparisonId: null, status: '', phase: '', counts: null, notes: [], reportName: '', error: null, lost: false
+          comparisonId: null,
+          status: '',
+          phase: '',
+          actualType: '',
+          typeLabel: '',
+          counts: null,
+          notes: [],
+          reportName: '',
+          error: null,
+          lost: false
         })
       }
       // 同一类型、同一对文件的重试复用原键：超时/断网后再次点击仍只创建一个任务
@@ -270,6 +314,9 @@ export default {
         comparisonId: state.comparison_id,
         status: state.status || this.session.status,
         phase: state.phase || '',
+        // 服务端认定的类型与中文名（提交响应与每次轮询都带；老响应没有时保留上一次的值）
+        actualType: state.type || this.session.actualType,
+        typeLabel: state.type_label || this.session.typeLabel,
         counts: state.counts || this.session.counts,
         notes: state.notes || [],
         reportName: state.report_name || '',
@@ -345,12 +392,6 @@ export default {
 .compare-form {
   margin-top: 4px;
 }
-.tip {
-  width: 100%;
-  color: #909399;
-  font-size: 12px;
-  line-height: 20px;
-}
 .toolbar {
   display: flex;
   gap: 8px;
@@ -388,6 +429,15 @@ export default {
   grid-template-columns: repeat(3, 1fr);
   gap: 12px;
   margin: 14px 0;
+}
+/* 零组件：4 张卡先按 2x2 排，窗口够宽再排成 4 列，避免窄窗口挤成一列溢出 */
+.counts-four {
+  grid-template-columns: repeat(2, 1fr);
+}
+@media (min-width: 720px) {
+  .counts-four {
+    grid-template-columns: repeat(4, 1fr);
+  }
 }
 .count {
   display: flex;

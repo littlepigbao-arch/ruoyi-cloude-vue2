@@ -8,7 +8,7 @@
       </div>
       <div class="inventory-toolbar">
         <span class="hint">
-          从生成窗口提交归档参数生成清册 ZIP；从比对窗口上传两份成品附件 1 生成差异比较报告。
+          从生成窗口提交归档参数生成清册 ZIP；从比对窗口选择类型，上传两份同类型成品（附件 1～4）生成差异比较报告。
         </span>
         <el-button type="primary" size="small" :disabled="false" @click="openEntry">单机清册</el-button>
       </div>
@@ -67,6 +67,10 @@ function newGenerateSession () {
 function newCompareSession () {
   return {
     type: 'module',
+    // 服务端认定的类型与中文名（状态响应的 type / type_label）：结果区按它显示。
+    // 必须在建会话时声明，Vue 2 才能对后写入的值做响应式更新（直接用 Object.assign 新增属性不会触发视图）
+    actualType: '',
+    typeLabel: '',
     previous: null,
     current: null,
     comparisonId: null,
