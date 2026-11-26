@@ -1,6 +1,7 @@
 <template>
   <el-dialog
     :visible="visible"
+    @update:visible="$emit('update:visible', $event)"
     title="整体填充结果"
     fullscreen
     append-to-body

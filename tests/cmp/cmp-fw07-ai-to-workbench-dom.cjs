@@ -348,6 +348,71 @@ async function main () {
     assert.strictEqual(JSON.stringify(vm.localAssoc), snapshot, '同一份建议只能套用一次')
   })
 
+  await test('工作台叉号同步关闭状态，并保留未保存草稿的确认拦截', async function () {
+    const workbenchPath = 'src/views/cmp/components/FillWorkbench.vue'
+    const workbench = loadSfcOptions(workbenchPath, {
+      '@/api/cmp/request': {},
+      './FwBlockList': {}
+    })
+    const dialogTag = fs.readFileSync(path.join(ROOT, workbenchPath), 'utf8').match(/<el-dialog\b[^>]*>/)[0]
+    const addEventListener = window.addEventListener
+    window.addEventListener = addEventListener || function () {}
+    let dialogMethods
+    try {
+      const elementDialog = require('element-ui/lib/dialog')
+      dialogMethods = (elementDialog.default || elementDialog).methods
+    } finally {
+      window.addEventListener = addEventListener
+    }
+    let confirmed = false
+    let prompts = 0
+    const vm = new Vue({
+      data: function () { return { visible: true, hasUnsavedDrafts: false } },
+      template: '<div><workbench :visible.sync="visible" :has-unsaved-drafts="hasUnsavedDrafts" /></div>',
+      components: {
+        workbench: {
+          props: ['visible', 'hasUnsavedDrafts'],
+          template: dialogTag + '</el-dialog>',
+          methods: {
+            handleClose: workbench.methods.handleClose,
+            $confirm: function () {
+              prompts++
+              return confirmed ? Promise.resolve() : Promise.reject(new Error('cancel'))
+            }
+          },
+          components: {
+            'el-dialog': {
+              props: ['visible', 'beforeClose'],
+              template: '<button v-if="visible" @click="handleClose">关闭</button>',
+              methods: { handleClose: dialogMethods.handleClose, hide: dialogMethods.hide }
+            }
+          }
+        }
+      }
+    }).$mount()
+    try {
+      vm.$el.querySelector('button').click()
+      await flush()
+      assert.strictEqual(vm.visible, false, '叉号应把关闭状态同步给详情页')
+      assert.strictEqual(prompts, 0)
+
+      vm.visible = true
+      vm.hasUnsavedDrafts = true
+      await Vue.nextTick()
+      vm.$el.querySelector('button').click()
+      await flush()
+      assert.strictEqual(vm.visible, true, '取消确认应保持工作台打开')
+
+      confirmed = true
+      vm.$el.querySelector('button').click()
+      await flush()
+      assert.strictEqual(vm.visible, false, '确认后应同步关闭状态')
+      assert.strictEqual(prompts, 2)
+    } finally {
+      vm.$destroy()
+    }
+  })
+
   await new Promise(function (r) { setTimeout(r, 10) })
   if (unhandled.length) {
     failures += 0      // 已在监听器里计入
