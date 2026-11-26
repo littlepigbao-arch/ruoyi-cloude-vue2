@@ -75,6 +75,7 @@ function loadSfc (text, extraStubs) {
     if (spec === '@/api/cmp/contentUsage') return require(path.resolve(ROOT, 'src/api/cmp/contentUsage'))
     if (spec === '@/api/cmp/aiFill') return require(path.resolve(ROOT, 'src/api/cmp/aiFill'))
     if (spec === '@/api/cmp/sectionProjection') return require(path.resolve(ROOT, 'src/api/cmp/sectionProjection'))
+    if (spec === '@/api/cmp/fillWorkspace') return require(path.resolve(ROOT, 'src/api/cmp/fillWorkspace'))
     if (spec.indexOf('./components/') === 0 || spec.indexOf('./ValueItemsView') === 0 ||
         spec.indexOf('./ContentTransferDialog') === 0 || spec.indexOf('./flightGuard') === 0) {
       try { return require(path.resolve(ROOT, 'src/views/cmp/components', spec.replace('./', '') + '.js')) } catch (e) { return {} }

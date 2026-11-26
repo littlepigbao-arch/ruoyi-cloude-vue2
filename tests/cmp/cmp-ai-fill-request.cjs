@@ -11,7 +11,7 @@ const assert = require('assert')
 
 const ROOT = path.resolve(__dirname, '../..')
 
-function loadProductionRequest (baseURL) {
+function loadProductionRequest (baseURL, capture) {
   let code = fs.readFileSync(path.join(ROOT, 'src/api/cmp/request.js'), 'utf8')
   code = code
     .replace(/^import\s*\{([\s\S]*?)\}\s*from\s+'([^']+)'\s*;?\s*$/gm, "const {$1} = require('$2');")
@@ -22,7 +22,10 @@ function loadProductionRequest (baseURL) {
   const axiosShim = {
     create: function (options) {
       const inst = realAxios.create(Object.assign({}, options, { baseURL: baseURL, proxy: false }))
-      const wrapper = function (config) { return inst(config) }
+      const wrapper = function (config) {
+      if (capture) capture.push(config)
+      return inst(config)
+    }
       wrapper.interceptors = { request: { use: function () {} } }
       return wrapper
     }
@@ -119,6 +122,18 @@ async function test (name, fn) {
       }
       await Promise.all([api.previewAiFill(doc, body), api.previewAiFill(doc, body)])
       assert.strictEqual(srv.posts.length, 2, 'AI 填充不再合并在途请求，实际 ' + srv.posts.length)
+    })
+
+    await test('AI 预览使用长超时（覆盖约 7 分钟调用，不能沿用 120s）', async function () {
+      const captured = []
+      const api2 = loadProductionRequest('http://127.0.0.1:' + srv.port, captured)
+      await api2.previewAiFill('cmp-doc-timeout', {
+        catalogVersion: 'cmp-requirements-v1',
+        resultIdentity: { jobId: 'pj-t', attemptNo: 1, manifestSha256: 'sha-t' }
+      })
+      assert.strictEqual(captured.length, 1, '应发出一次预览请求')
+      assert.strictEqual(captured[0].timeout, 660000,
+        'AI 预览超时必须为 660s（≥ 网关 600s），实际 ' + captured[0].timeout)
     })
 
     await test('目录版本不同 → 不合并', async function () {

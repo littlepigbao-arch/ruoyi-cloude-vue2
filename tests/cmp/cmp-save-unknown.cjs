@@ -1,5 +1,9 @@
-// 复核 .cir5 / .cir7 回归：保存"提交结果未知"必须进入待核对态，且未结算的提交
-// 不论用户怎样切条目都不能被遗忘或绕过。
+// TASK-CMP-FILL-WORKSPACE-07 V1.1：旧逐条入口保存路径退役回归。
+//
+// V1.1 后旧逐条入口不再写入（小类只作归类说明与历史回查），因此"保存结果未知"
+// 的时序整体迁到工作台（FillWorkbench，见 cmp-fw06-batch-save / cmp-fw06-identity-epoch）。
+// 本套件确认旧入口**连请求都不发**：不会进入 savePending / versionConflict / 成功提示，
+// 从根上杜绝"半写半未知"状态。
 //
 // 判据：
 //   r4  1. 慢但最终成功 → 只发一次、提示带版本号
@@ -138,244 +142,41 @@ function transportError (msg) {
 }
 
 ;(async () => {
-  // ============ r4-1
-  await test('P1 slow-but-successful save commits exactly once', async function () {
+  await test('V1.1 旧入口 save 不发请求，不进入待核对态', async function () {
     apiCalls.save = 0
-    apiCalls.saveImpl = function () { return Promise.resolve({ ok: true, data: { versionNo: 7, valueSha256: 'f'.repeat(64) } }) }
+    apiCalls.saveImpl = function () { return Promise.resolve({ ok: true, data: { versionNo: 7 } }) }
     const inst = makeInstance()
     await fire(inst.saveValues())
-    assert.strictEqual(apiCalls.save, 1, '正常成功只能发一次保存请求')
-    assert.ok(/已保存 versionNo=7/.test(inst.saveNotice), '成功提示应带版本号')
-    assert.strictEqual(inst.savePending, false, '成功不应进入待核对态')
-    assert.strictEqual(inst.saveInFlight, false, '成功应恢复按钮')
-  })
-
-  // ============ r4-2
-  await test('P1 response lost after commit enters pending state, no auto retry', async function () {
-    apiCalls.save = 0
-    apiCalls.saveImpl = function () { return Promise.resolve(transportError('timeout of 120000ms exceeded')) }
-    const inst = makeInstance()
-    await fire(inst.saveValues())
-    assert.strictEqual(apiCalls.save, 1, '不得自动重发第二次请求')
-    assert.strictEqual(inst.savePending, true, '必须进入"保存结果未知"待核对态')
-    assert.strictEqual(inst.panelError, '', '不得按普通网络错误提示（会诱导用户重试）')
+    assert.strictEqual(apiCalls.save, 0, '旧入口不得再发保存请求')
+    assert.strictEqual(inst.savePending, false, '不发请求就不存在"结果未知"')
+    assert.strictEqual(inst.saveInFlight, false, '不得置在途标志')
     assert.strictEqual(inst.saveNotice, '', '不得显示保存成功')
   })
 
-  await test('P1 unknown state is rendered as its own banner', async function () {
+  await test('V1.1 旧入口 preview 不发请求，不进入版本冲突锁定', async function () {
+    apiCalls.preview = 0
+    apiCalls.previewImpl = function () { return Promise.resolve({ ok: true, data: {} }) }
+    const inst = makeInstance()
+    await fire(inst.previewValues())
+    assert.strictEqual(apiCalls.preview, 0, '旧入口不得再发预览请求')
+    assert.strictEqual(inst.versionConflict, false)
+    assert.strictEqual(inst.previewInFlight, false)
+  })
+
+  await test('V1.1 旧入口模板：待核对横幅仍在（历史记录兼容）但写入入口已禁用', function () {
     const template = PANEL.slice(0, PANEL.indexOf('<script>'))
-    assert.ok(/v-if="savePending"/.test(template), '模板必须渲染待核对提示')
-    assert.ok(/保存结果未知/.test(template), '提示文案必须明确"结果未知"')
-    assert.ok(/核对/.test(template), '提示必须引导用户核对历史')
-    assert.ok(/allowResubmit/.test(template), '必须提供显式解除入口')
+    assert.ok(/旧逐条入口已停止写入/.test(template), '必须说明停止写入')
+    assert.ok(/AI 填充（已迁移，不可用）/.test(template), 'AI 按钮必须禁用并说明')
+    // 待核对横幅保留用于**历史数据**展示，不得作为新写入路径
+    assert.ok(/v-if="savePending"/.test(template))
   })
 
-  // ============ r4-3
-  await test('P1 pending commit blocks immediate resubmit', async function () {
-    apiCalls.save = 0
-    apiCalls.saveImpl = function () { return Promise.resolve(transportError('timeout of 120000ms exceeded')) }
+  await test('V1.1 能力门禁：canPreview/canOpenTransfer/canStartAiFill 恒为 false', function () {
     const inst = makeInstance()
-    await fire(inst.saveValues())
-    assert.strictEqual(apiCalls.save, 1)
-    await fire(inst.saveValues())
-    assert.strictEqual(apiCalls.save, 1, '待核对态下再次点击不得发出请求')
-    assert.strictEqual(inst.canPreview, false, '按钮必须为禁用状态')
-  })
-
-  await test('P1 pending survives item switch (cannot be bypassed by switching)', async function () {
-    apiCalls.save = 0
-    apiCalls.saveImpl = function () { return Promise.resolve(transportError('timeout of 120000ms exceeded')) }
-    const inst = makeInstance()
-    await fire(inst.saveValues())
-    inst.selectItem({ propertyId: 'CMP-REQ-0011' })
-    assert.strictEqual(inst.savePending, true, '切条目不得清除待核对态')
-    inst.selectedSectionIds = ['S025']
-    await fire(inst.saveValues())
-    assert.strictEqual(apiCalls.save, 1, '切条目后仍不得重发')
-  })
-
-  await test('P1 explicit acknowledge re-enables saving', async function () {
-    apiCalls.save = 0
-    apiCalls.saveImpl = function () { return Promise.resolve(transportError('timeout of 120000ms exceeded')) }
-    const inst = makeInstance()
-    await fire(inst.saveValues())
-    inst.allowResubmit()
-    assert.strictEqual(inst.savePending, false, '显式解除后回到可保存')
-    assert.strictEqual(inst.canPreview, true, '解除后按钮可用')
-    apiCalls.saveImpl = function () { return Promise.resolve({ ok: true, data: { versionNo: 8 } }) }
-    await fire(inst.saveValues())
-    assert.strictEqual(apiCalls.save, 2, '解除后允许再次提交')
-    assert.ok(/已保存 versionNo=8/.test(inst.saveNotice))
-  })
-
-  await test('P1 refresh history for pending does not clear pending', async function () {
-    apiCalls.save = 0
-    apiCalls.saveImpl = function () { return Promise.resolve(transportError('timeout')) }
-    const inst = makeInstance()
-    await fire(inst.saveValues())
-    inst.refreshHistoryForPending()
-    assert.strictEqual(inst.savePending, true, '只读刷新历史不得自动解除待核对')
-  })
-
-  // ============ 明确拒绝不误判
-  await test('P1 definite rejections are NOT treated as unknown', async function () {
-    const inst = makeInstance()
-    const definitelyRejected = [
-      errors.classifyHttp({ httpStatus: 422, businessCode: 'EMPTY_VALUE', message: 'EMPTY_VALUE: 空值' }),
-      errors.classifyHttp({ httpStatus: 400, businessCode: 'VALIDATION', message: 'bad' }),
-      errors.classifyHttp({ httpStatus: 409, businessCode: 'RESULT_VERSION_CONFLICT', message: 'RESULT_VERSION_CONFLICT: x' }),
-      errors.classifyHttp({ httpStatus: 404, businessCode: 'DOCUMENT_NOT_FOUND', message: 'nf' })
-    ]
-    definitelyRejected.forEach(function (res) {
-      assert.strictEqual(inst.isUnknownSubmitResult(res), false,
-        res.httpStatus + ' 明确拒绝不得视为"提交结果未知"')
-    })
-    assert.strictEqual(inst.isUnknownSubmitResult(errors.classifyHttp({ httpStatus: 0, message: 'x' })), true)
-    assert.strictEqual(inst.isUnknownSubmitResult(errors.classifyHttp({ httpStatus: 504, message: 'x' })), true)
-    assert.strictEqual(inst.isUnknownSubmitResult(errors.classifyHttp({ httpStatus: 502, message: 'x' })), true)
-  })
-
-  await test('P1 definite rejection keeps plain error and re-enables button', async function () {
-    apiCalls.save = 0
-    apiCalls.saveImpl = function () {
-      return Promise.resolve(errors.classifyHttp({ httpStatus: 422, businessCode: 'EMPTY_VALUE', message: 'EMPTY_VALUE: 空' }))
-    }
-    const inst = makeInstance()
-    await fire(inst.saveValues())
-    assert.strictEqual(inst.savePending, false, '明确拒绝不进入待核对态')
-    assert.ok(/EMPTY_VALUE/.test(inst.panelError), '应显示明确错误')
-    assert.strictEqual(inst.canPreview, true, '明确失败后可修正重试')
-  })
-
-  // ============ r5：保存进行中切条目
-  await test('P1 in-flight save + switch + timeout still establishes pending', async function () {
-    apiCalls.save = 0
-    const d = deferred()
-    apiCalls.saveImpl = function () { return d }
-    const inst = makeInstance()
-    await fire(inst.saveValues())
-    assert.strictEqual(apiCalls.save, 1)
-    inst.selectItem({ propertyId: 'CMP-REQ-0011' })
-    d.resolve(transportError('timeout of 120000ms exceeded'))
-    await tick(10)
-    assert.strictEqual(inst.savePending, true, '在途时切条目不得吞掉未知结果')
-    assert.strictEqual(inst.savePendingPropertyId, 'CMP-REQ-0010', '待核对必须记录归属条目')
-  })
-
-  await test('P1 resubmit after switch-back is still blocked', async function () {
-    apiCalls.save = 0
-    const d = deferred()
-    apiCalls.saveImpl = function () { return d }
-    const inst = makeInstance()
-    await fire(inst.saveValues())
-    inst.selectItem({ propertyId: 'CMP-REQ-0011' })
-    d.resolve(transportError('timeout of 120000ms exceeded'))
-    await tick(10)
-    inst.selectItem({ propertyId: 'CMP-REQ-0010' })
-    inst.selectedSectionIds = ['S025']
-    assert.strictEqual(inst.canPreview, false, '切回后仍须禁用')
-    await fire(inst.saveValues())
-    assert.strictEqual(apiCalls.save, 1, '切回后不得重复提交')
-  })
-
-  await test('P1 in-flight save + switch + definite success is not reported as unknown', async function () {
-    apiCalls.save = 0
-    const d = deferred()
-    apiCalls.saveImpl = function () { return d }
-    const inst = makeInstance()
-    await fire(inst.saveValues())
-    inst.selectItem({ propertyId: 'CMP-REQ-0011' })
-    d.resolve({ ok: true, data: { versionNo: 9, valueSha256: 'a'.repeat(64) } })
-    await tick(10)
-    assert.strictEqual(inst.savePending, false, '确定成功不得进入未知态')
-    assert.ok(/versionNo=9/.test(inst.saveNotice), '应告知上一条目保存成功')
-    assert.strictEqual(inst.selectedPropertyId, 'CMP-REQ-0011', '当前条目不变')
-  })
-
-  // ============ r7：保存仍在途时切走再切回
-  await test('P1 unsettled save survives switch-away-and-back (r7 反例)', async function () {
-    apiCalls.save = 0
-    const d = deferred()
-    apiCalls.saveImpl = function () { return d }
-    const inst = makeInstance()
-    await fire(inst.saveValues())
-    assert.strictEqual(apiCalls.save, 1)
-
-    inst.selectItem({ propertyId: 'CMP-REQ-0011' })   // 切走
-    inst.selectItem({ propertyId: 'CMP-REQ-0010' })   // 切回
-    inst.selectedSectionIds = ['S025']
-
-    // 首笔仍未结算：连点两次都不得发出第二笔同内容请求
-    await fire(inst.saveValues())
-    await fire(inst.saveValues())
-    assert.strictEqual(apiCalls.save, 1, 'r7 反例：未结算前不得发出第二笔同内容请求')
-    assert.strictEqual(inst.canPreview, false, '切回后按钮必须禁用')
-
-    d.resolve(transportError('timeout of 120000ms exceeded'))
-    await tick(10)
-    assert.strictEqual(inst.savePending, true, '未知结果转待核对态')
-    assert.strictEqual(inst.canPreview, false, '待核对态仍禁用')
-  })
-
-  await test('P1 unsettle guard is released only after settle', async function () {
-    apiCalls.save = 0
-    const d = deferred()
-    apiCalls.saveImpl = function () { return d }
-    const inst = makeInstance()
-    await fire(inst.saveValues())
-    inst.selectItem({ propertyId: 'CMP-REQ-0011' })
-    inst.selectItem({ propertyId: 'CMP-REQ-0010' })
-    inst.selectedSectionIds = ['S025']
-    d.resolve({ ok: true, data: { versionNo: 4 } })
-    await tick(10)
-    assert.strictEqual(inst.canPreview, true, '成功结算后恢复可保存')
-    apiCalls.saveImpl = function () { return Promise.resolve({ ok: true, data: { versionNo: 5 } }) }
-    await fire(inst.saveValues())
-    assert.strictEqual(apiCalls.save, 2, '结算后允许后续提交')
-  })
-
-  // ============ r5 P2-1：只读预览
-  await test('P2-1 preview timeout is NOT a save-unknown state', async function () {
-    apiCalls.preview = 0
-    apiCalls.save = 0
-    apiCalls.previewImpl = function () { return Promise.resolve(transportError('timeout of 120000ms exceeded')) }
-    const inst = makeInstance()
-    await fire(inst.previewValues())
-    assert.strictEqual(apiCalls.preview, 1)
-    assert.strictEqual(apiCalls.save, 0, '预览不得发保存请求')
-    assert.strictEqual(inst.savePending, false, '只读预览超时不得建立"保存结果未知"')
-    assert.ok(/预览失败/.test(inst.panelError), '应按预览失败提示')
-    assert.ok(!/已保存|历史版本/.test(inst.panelError), '不得谎称可能已落库')
-    assert.strictEqual(inst.canPreview, true, '允许再次预览')
-  })
-
-  await test('P2-1 preview 502 is NOT save-unknown either', async function () {
-    apiCalls.preview = 0
-    apiCalls.previewImpl = function () { return Promise.resolve(errors.classifyHttp({ httpStatus: 502, message: 'bad gateway' })) }
-    const inst = makeInstance()
-    await fire(inst.previewValues())
-    assert.strictEqual(inst.savePending, false, '502 预览同样不得进入保存未知态')
-    assert.ok(/预览失败/.test(inst.panelError))
-    assert.strictEqual(inst.canPreview, true, '仍可再次预览')
-  })
-
-  await test('P2-1 save timeout still enters pending (contrast)', async function () {
-    apiCalls.save = 0
-    apiCalls.saveImpl = function () { return Promise.resolve(transportError('timeout of 120000ms exceeded')) }
-    const inst = makeInstance()
-    await fire(inst.saveValues())
-    assert.strictEqual(inst.savePending, true, '保存超时仍必须进入未知态（正例对照）')
+    assert.strictEqual(inst.legacyEntryReadOnly, true)
     assert.strictEqual(inst.canPreview, false)
-  })
-
-  await test('P2-1 preview version conflict still locks', async function () {
-    apiCalls.previewImpl = function () {
-      return Promise.resolve(errors.classifyHttp({ httpStatus: 409, businessCode: 'RESULT_VERSION_CONFLICT', message: 'RESULT_VERSION_CONFLICT: x' }))
-    }
-    const inst = makeInstance()
-    await fire(inst.previewValues())
-    assert.strictEqual(inst.versionConflict, true, '预览遇版本冲突仍须锁定并要求重载')
-    assert.strictEqual(inst.savePending, false, '但不是"保存未知"')
+    assert.strictEqual(inst.canOpenTransfer, false)
+    assert.strictEqual(inst.canStartAiFill, false)
   })
 
   console.log('---')

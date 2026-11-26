@@ -66,6 +66,11 @@ function buildPreviewPayload (p) {
   const payload = {
     catalogVersion: p && p.catalogVersion ? String(p.catalogVersion) : ''
   }
+  // V1.1：AI 填充只有工作台模式——候选目标仅 9 个 A. 大类，服务端要求
+  // sourceCoverage=true（旧逐条面板不传该字段会被服务端以 AI_FILL_WORKBENCH_ONLY 拒绝）。
+  if (p && p.sourceCoverage === true) {
+    payload.sourceCoverage = true
+  }
   if (p && p.resultIdentity) {
     payload.resultIdentity = {
       jobId: p.resultIdentity.jobId || null,

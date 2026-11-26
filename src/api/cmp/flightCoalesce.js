@@ -21,7 +21,13 @@ const KIND = Object.freeze({
   LIST_DOCUMENTS: 'list-documents',
   DOCUMENT_DETAIL: 'document-detail',
   // TASK-CMP-AI-FILL-05：AI 填充预览（与保存/取值是不同的只读操作）
-  AI_FILL: 'ai-fill'
+  AI_FILL: 'ai-fill',
+  // TASK-CMP-FILL-WORKSPACE-07：整体填充工作台（只读查询，按 documentId 合并在途）
+  FILL_WORKSPACE: 'fill-workspace',
+  // 目标汇总内容（大类/叶子直达，按 documentId + propertyId 合并）
+  FILL_TARGET_CONTENT: 'fill-target-content',
+  // 保存回执查询（幂等核对）
+  FILL_OPERATION: 'fill-operation'
 })
 
 function isPlainObject (v) {

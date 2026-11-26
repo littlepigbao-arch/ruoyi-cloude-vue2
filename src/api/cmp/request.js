@@ -19,6 +19,10 @@ const instance = axios.create({
 // 耗时随资产数线性增长（30 页样本 36 个资产实测 ~12s）。沿用上传的 120s 上限，
 // 否则前端 10s 先超时、后端已落库，用户会看到"超时"但版本已增加。
 const RESULT_VERIFY_TIMEOUT_MS = 120000
+// AI 填充预览：真实智能体单次可能约 7 分钟（任务书 §4.2）。
+// 必须与网关/反向代理（≥600s）匹配，并留出余量；否则浏览器先在 120s 结束等待，
+// 页面显示"结果未知"，而服务端仍在执行。
+const AI_FILL_TIMEOUT_MS = 660000
 
 // 轻量状态查询上限：自动轮询/手动刷新只走 view=status（不读 MinIO、不做结果核验），
 // 因此保持 10s 级短等待；**不得**用它的超时去等待整份资产核验。
@@ -321,7 +325,7 @@ export function previewAiFill (documentId, payload) {
     method: 'post',
     url: '/v1/documents/' + encodeURIComponent(documentId) + '/ai-fill/preview',
     data: payload,
-    timeout: RESULT_VERIFY_TIMEOUT_MS,
+    timeout: AI_FILL_TIMEOUT_MS,
     _cmpOp: 'ai-fill'
     // r16 P2：AI 填充**不做在途合并**。它的输入是完整的两棵树 + 人工草稿，
     // 任何差异（草稿 S1/S2、结果身份、目录版本）都必须各自送达；
@@ -352,6 +356,68 @@ export function getResultAsset (documentId, assetId, identity) {
   })
 }
 
+// ---------------- 填充工作台（TASK-CMP-FILL-WORKSPACE-07 FW05/FW06，契约 cmp-fill-workspace-v2） ----------------
+
+/**
+ * 整体填充结果（只读，权威 saved 口径）：一次返回源树/正式树/覆盖/目标索引。
+ * 服务端基于已核验结构装配 → 与预览/保存同档长等待；按 documentId 合并在途。
+ */
+export function getFillWorkspace (documentId) {
+  return requestJson({
+    method: 'get',
+    url: '/v1/documents/' + encodeURIComponent(documentId) + '/fill-workspace',
+    timeout: RESULT_VERIFY_TIMEOUT_MS,
+    _cmpOp: 'fill-workspace',
+    _cmpFlight: { kind: KIND.FILL_WORKSPACE, params: { documentId: documentId } }
+  })
+}
+
+/**
+ * 目标汇总内容（契约 §4.2）：直接关联 + 下属叶子关联按文档顺序合并，
+ * 同块只出现一次并注明全部来源。只读；按 (documentId, propertyId) 合并在途。
+ */
+export function getFillTargetContent (documentId, propertyId) {
+  return requestJson({
+    method: 'get',
+    url: '/v1/documents/' + encodeURIComponent(documentId) + '/fill-targets/' +
+      encodeURIComponent(propertyId) + '/content',
+    timeout: RESULT_VERIFY_TIMEOUT_MS,
+    _cmpOp: 'fill-target-content',
+    _cmpFlight: {
+      kind: KIND.FILL_TARGET_CONTENT,
+      params: { documentId: documentId, propertyId: propertyId }
+    }
+  })
+}
+
+/**
+ * 批量保存（契约 §5）：**写请求绝不做在途合并**——同一 operationId 的幂等由服务端
+ * 持久化回执保证，前端只负责双击/重试复用同一 operationId（fillWorkspace.js 会话）。
+ */
+export function saveFillWorkspace (documentId, payload) {
+  return requestJson({
+    method: 'post',
+    url: '/v1/documents/' + encodeURIComponent(documentId) + '/fill-workspace/save',
+    data: payload,
+    timeout: RESULT_VERIFY_TIMEOUT_MS,
+    _cmpOp: 'fill-workspace-save'
+  })
+}
+
+/** 保存回执查询（契约 §5.3）：响应丢失后用同一 operationId 核对已存回执。只读。 */
+export function getFillOperation (documentId, operationId) {
+  return requestJson({
+    method: 'get',
+    url: '/v1/documents/' + encodeURIComponent(documentId) + '/fill-operations/' +
+      encodeURIComponent(operationId),
+    _cmpOp: 'fill-operation',
+    _cmpFlight: {
+      kind: KIND.FILL_OPERATION,
+      params: { documentId: documentId, operationId: operationId }
+    }
+  })
+}
+
 export default {
   listDocuments,
   getDocument,
@@ -371,5 +437,9 @@ export default {
   getPropertyValueAsset,
   getContentUsage,
   getResultAsset,
-  previewAiFill
+  previewAiFill,
+  getFillWorkspace,
+  getFillTargetContent,
+  saveFillWorkspace,
+  getFillOperation
 }

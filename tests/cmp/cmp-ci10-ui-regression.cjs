@@ -150,7 +150,9 @@ function backendOverview () {
     assert.strictEqual(compute(inst, 'canPreview'), false, '未勾选时不可预览')
     inst.selectedSectionIds = ['S025']
     assert.strictEqual(compute(inst, 'checkedSectionIds').length, 1, '计算属性必须反映勾选')
-    assert.strictEqual(compute(inst, 'canPreview'), true, '勾选后预览/保存可用')
+    // V1.1：旧逐条入口只读——即使有勾选，预览/保存也不可用（写入已迁移到工作台大类）
+    assert.strictEqual(compute(inst, 'legacyEntryReadOnly'), true, '旧入口必须标记为只读')
+    assert.strictEqual(compute(inst, 'canPreview'), false, 'V1.1：旧入口停止写入，预览/保存不可用')
   })
 
   await test('CI10-B section picker moved to transfer dialog', async function () {

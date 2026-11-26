@@ -80,7 +80,8 @@ function loadOptions () {
     .replace('export default {', 'module.exports = {')
   const stub = (spec) => {
     if (spec === '@/api/cmp/request') return cmpApi
-    if (spec === './components/RequirementPanel' || spec === './components/ParseWarnings') return {}
+    if (spec === './components/RequirementPanel' || spec === './components/ParseWarnings' ||
+        spec === './components/FillWorkbench') return {}
     return require(path.resolve(ROOT, 'src/api/cmp/' + spec.replace('@/api/cmp/', '')))
   }
   const m = { exports: null }

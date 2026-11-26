@@ -204,5 +204,8 @@ module.exports = {
   projectSectionNode: projectSectionNode,
   projectSectionTree: projectSectionTree,
   flattenSections: flattenSections,
-  resolveSectionSelection: resolveSectionSelection
+  resolveSectionSelection: resolveSectionSelection,
+  // TASK-CMP-FILL-WORKSPACE-07：工作台左树复用同一套"编号 + 标题"拼接
+  // （number 可能是空串或 "A.1" 等非数字形态，空编号只显示标题）。
+  joinLabel: joinLabel
 }

@@ -85,7 +85,19 @@
         <el-card shadow="never" class="cmp-card">
           <div slot="header" class="cmp-card-header">
             <span>解析结果</span>
-            <el-button v-if="resultAvailableNow" size="mini" :disabled="structureLoading" @click="loadStructure">重新加载</el-button>
+            <div>
+              <!-- TASK-CMP-FILL-WORKSPACE-07 FW05：整体填充工作台入口（刷新后仍可用，数据来自服务端回读） -->
+              <el-button size="mini" :disabled="!resultAvailableNow" @click="fillWorkbenchVisible = true">整体填充结果</el-button>
+              <el-button
+                size="mini"
+                type="primary"
+                plain
+                :loading="fillAiRunning"
+                :disabled="!resultAvailableNow || fillAiRunning"
+                @click="startWorkbenchAiFill"
+              >AI 填充（工作台）</el-button>
+              <el-button v-if="resultAvailableNow" size="mini" :disabled="structureLoading" @click="loadStructure">重新加载</el-button>
+            </div>
           </div>
 
           <template v-if="resultAvailableNow">
@@ -202,6 +214,27 @@
     >
       <iframe v-if="sourceUrl" :src="sourceUrl" class="cmp-source-frame" title="原件回查" />
     </el-dialog>
+
+    <el-alert
+      v-if="fillAiNotice"
+      :title="fillAiNotice"
+      type="warning"
+      :closable="true"
+      show-icon
+      class="cmp-inline-alert"
+      @close="fillAiNotice = ''"
+    />
+
+    <!-- 整体填充工作台（TASK-CMP-FILL-WORKSPACE-07 FW05/FW06） -->
+    <fill-workbench
+      ref="fillWorkbench"
+      :visible.sync="fillWorkbenchVisible"
+      :document-id="documentId"
+      :blocks="blocks"
+      :asset-queue="assetQueue"
+      :ai-draft="fillAiDraft"
+      @locate-source="onPanelLocateSource"
+    />
   </div>
 </template>
 
@@ -218,12 +251,16 @@ import { createIdempotencyKeySession } from '@/api/cmp/payload'
 import { appendPageFragment } from '@/api/cmp/range'
 import { identityFromStructure } from '@/api/cmp/requirements'
 import { projectSectionTree, resolveSectionSelection } from '@/api/cmp/sectionProjection'
+import { buildPreviewPayload, validatePreviewResponse } from '@/api/cmp/aiFill'
+import { sameFillIdentity } from '@/api/cmp/fillWorkspace'
+import { readFailureLabel } from '@/api/cmp/errors'
 import RequirementPanel from './components/RequirementPanel'
 import ParseWarnings from './components/ParseWarnings'
+import FillWorkbench from './components/FillWorkbench'
 
 export default {
   name: 'CmpDocumentDetail',
-  components: { RequirementPanel, ParseWarnings },
+  components: { RequirementPanel, ParseWarnings, FillWorkbench },
   data() {
     return {
       documentId: this.$route.params.documentId,
@@ -252,6 +289,10 @@ export default {
       currentSectionId: null,
       // 浏览结构时的结果身份（契约 §4：预览/保存原样带回，缺失则由服务端拒绝）
       resultIdentity: null,
+      // AI 填充（工作台模式）：sourceCoverage=true 的预览结果，交给工作台转成未保存草稿
+      fillAiRunning: false,
+      fillAiDraft: null,
+      fillAiNotice: '',
       // TASK-CMP-READ-PERFORMANCE-04 §6.2：**页面级共享资产队列**。
       // 详情、条目面板、穿梭弹窗共用这一个实例 → 三类资产合计实际在途 ≤ 2。
       assetQueue: null,
@@ -265,7 +306,9 @@ export default {
       sourceUrl: '',
       sourcePage: 0,
       sourceObjectUrl: '',
-      assetUrls: {}
+      assetUrls: {},
+      // 整体填充工作台入口（FW05）
+      fillWorkbenchVisible: false
     }
   },
   computed: {
@@ -437,6 +480,17 @@ export default {
     }
     this.loadDocument()
   },
+  // FW06：切文档/离开页面前，工作台有未保存草稿必须显式处理
+  beforeRouteLeave(to, from, next) {
+    const wb = this.$refs.fillWorkbench
+    if (wb && wb.hasUnsavedDrafts && typeof this.$confirm === 'function') {
+      this.$confirm('整体填充结果有未保存的修改，离开后丢失。确定离开？', '未保存修改', { type: 'warning' })
+        .then(() => next())
+        .catch(() => next(false))
+      return
+    }
+    next()
+  },
   beforeDestroy() {
     if (this._onVisibility && typeof document !== 'undefined' && document.removeEventListener) {
       document.removeEventListener('visibilitychange', this._onVisibility)
@@ -453,6 +507,74 @@ export default {
     this.revokeObjectUrls()
   },
   methods: {
+    /**
+     * AI 填充（工作台模式，FW07/AC15）：
+     *  1) 以 sourceCoverage=true 调 AI 预览——服务端才把 9 个大类也当目标、允许同原文多目标；
+     *  2) 响应身份必须与发起时一致（迟到/换代响应丢弃）；
+     *  3) 成功后自动打开双树工作台，把 AI_FILLED 建议转成**未保存草稿**（人工确认后才保存）。
+     */
+    async startWorkbenchAiFill () {
+      if (!this.resultAvailableNow || this.fillAiRunning) return
+      const docAtSend = this.documentId
+      const identityAtSend = this.resultIdentity
+      this.fillAiRunning = true
+      this.fillAiNotice = ''
+      try {
+        const catRes = await cmpApi.getRequirementCatalog()
+        if (docAtSend !== this.documentId) return          // 迟到响应：不写任何状态
+        if (!catRes || !catRes.ok) {
+          this.fillAiNotice = '[' + readFailureLabel(catRes) + '] 目录加载失败，AI 填充未发起'
+          return
+        }
+        const catalogVersion = (catRes.data && catRes.data.catalogVersion) || ''
+        const payload = buildPreviewPayload({
+          catalogVersion: catalogVersion,
+          resultIdentity: identityAtSend,
+          sourceCoverage: true
+        })
+        const res = await cmpApi.previewAiFill(docAtSend, payload)
+        if (docAtSend !== this.documentId) return
+        if (!res || !res.ok) {
+          this.fillAiNotice = '[' + readFailureLabel(res) + '] AI 填充未生成（人工入口不受影响）'
+          return
+        }
+        const check = validatePreviewResponse(res.data)
+        if (!check.ok) {
+          this.fillAiNotice = 'AI 填充结果不可用：' + check.reason
+          return
+        }
+        // 任务/核验状态核对（复核 BLOCKED 第四轮）：
+        //   新一轮解析已启动但结构尚未换版时，resultIdentity 仍是上一版，
+        //   只比身份会漏判。落地必须同时确认：本页对**当前任务**仍有 AVAILABLE 核验结论。
+        if (!this.resultAvailableNow || !this.verificationStillValid) {
+          this.fillAiNotice = '解析任务或核验状态已变化，本次 AI 建议已丢弃（请刷新后重试）'
+          return
+        }
+        const respIdentity = res.data && res.data.resultIdentity
+        // 三重核对（复核 BLOCKED 第 1 条）：
+        //   ① 响应身份 == 发起时身份（服务端没有拿旧结果回话）；
+        //   ② **当前**身份仍 == 发起时身份（请求期间同文档换了版——只比 ① 会漏掉这种）；
+        //   ③ 响应身份 == 当前身份（同一件事的另一种说法，防实现漂移）。
+        // 任一不成立都不写入、不打开工作台：旧版草稿套到新结果上会把内容配错。
+        const nowIdentity = this.resultIdentity
+        if (!respIdentity || !identityAtSend ||
+            !sameFillIdentity(respIdentity, identityAtSend) ||
+            !nowIdentity || !sameFillIdentity(nowIdentity, identityAtSend) ||
+            !sameFillIdentity(respIdentity, nowIdentity)) {
+          this.fillAiNotice = 'AI 填充期间结果版本已变化，本次建议已丢弃（请刷新后重试）'
+          return
+        }
+        this.fillAiDraft = res.data
+        this.fillWorkbenchVisible = true
+      } catch (e) {
+        if (docAtSend === this.documentId) {
+          this.fillAiNotice = 'AI 填充失败：' + ((e && e.message) || '未知错误')
+        }
+      } finally {
+        if (docAtSend === this.documentId) this.fillAiRunning = false
+      }
+    },
+
     truncateSha,
     formatBytes,
     async loadDocument() {

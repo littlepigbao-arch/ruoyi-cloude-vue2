@@ -72,7 +72,11 @@ function loadOptions () {
     if (spec === '@/api/cmp/jobStatus') return js
     if (spec === '@/api/cmp/flightCoalesce') return require(path.resolve(ROOT, 'src/api/cmp/flightCoalesce'))
     if (spec === '@/api/cmp/assetQueue') return require(path.resolve(ROOT, 'src/api/cmp/assetQueue'))
-    if (spec === './components/RequirementPanel' || spec === './components/ParseWarnings') return {}
+    if (spec === './components/RequirementPanel' || spec === './components/ParseWarnings' ||
+        spec === './components/FillWorkbench') return {}
+    if (spec === '@/api/cmp/fillWorkspace') return require(path.resolve(ROOT, 'src/api/cmp/fillWorkspace'))
+    if (spec === '@/api/cmp/aiFill') return require(path.resolve(ROOT, 'src/api/cmp/aiFill'))
+    if (spec === '@/api/cmp/errors') return require(path.resolve(ROOT, 'src/api/cmp/errors'))
     throw new Error('unexpected import: ' + spec)
   }
   const m = { exports: null }

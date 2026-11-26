@@ -30,12 +30,19 @@
           <!-- 填充进度（不是合格率）：只有 state==='SAVED' 计入分子 -->
           <div class="cmp-progress-line">
             <span class="cmp-progress-label">{{ progressInfo.label }}</span>
-            <span class="cmp-muted">（填充进度，不是合格率）</span>
+            <span class="cmp-muted">（小类历史值统计，不是合格率；V1.1 不计入大类当前覆盖）</span>
             <span v-if="progressInfo.stale > 0" class="cmp-muted">｜来源版本待核对 {{ progressInfo.stale }}</span>
           </div>
-          <!-- AI 填充（TASK-CMP-AI-FILL-05）：一次点击由服务端配对整套条目，
-               只生成会话草稿，不写正式值；已有保存与人工草稿优先保留。 -->
+          <!-- AI 填充（TASK-CMP-AI-FILL-05）已于 V1.1 收敛到工作台：
+               旧逐条入口不再向小类生成草稿，只保留归类说明与历史回查。 -->
           <div class="cmp-ai-fill">
+            <el-alert
+              title="AI 填充已迁移到「AI 填充（工作台）」：本入口只保留小类归类说明与历史回查，不再生成填充草稿或写入正式值"
+              type="info"
+              :closable="false"
+              show-icon
+              class="cmp-inline-alert"
+            />
             <div class="cmp-ai-fill-bar">
               <el-button
                 size="small"
@@ -43,7 +50,7 @@
                 :loading="aiFillInFlight"
                 :disabled="!canStartAiFill"
                 @click="startAiFill"
-              >AI 填充</el-button>
+              >AI 填充（已迁移，不可用）</el-button>
               <el-radio-group
                 v-if="aiFillPreview"
                 v-model="aiFillFilter"
@@ -147,9 +154,19 @@
     <!-- 选中条目的填充编辑器 -->
     <el-card v-if="selectedItem" shadow="never" class="cmp-card">
       <div slot="header" class="cmp-card-header">
-        <span>填充：{{ selectedItem.labelZh }}</span>
+        <span>归类说明：{{ selectedItem.labelZh }}</span>
         <el-tag size="mini" :type="stateMetaOf(selectedItem).type">{{ stateMetaOf(selectedItem).label }}</el-tag>
       </div>
+      <div class="cmp-muted" style="margin-bottom: 8px">
+        所属大类：{{ selectedItemGroupLabel }}（小类只解释该大类收录的内容，不单独作为写入目标）
+      </div>
+      <el-alert
+        title="V1.1：旧逐条入口已停止写入。小类是所属大类的归类说明，仅用于历史回查；填充请使用「AI 填充（工作台）/ 整体填充结果」按大类保存。"
+        type="info"
+        :closable="false"
+        show-icon
+        class="cmp-inline-alert"
+      />
       <el-alert
         v-if="!structureIdentity"
         title="等待解析结构加载后才能预览/保存（需要浏览结构时的结果身份）"
@@ -518,12 +535,31 @@ export default {
       // 必须经**唯一适配入口**归一，不能只读顶层字段（否则真实章节全被当空）。
       return projectSectionTree(this.sectionTree)
     },
+    /** 选中条目所属大类的名称（V1.1 归类说明）。 */
+    selectedItemGroupLabel () {
+      if (!this.selectedItem) return ''
+      const gid = this.selectedItem.groupId
+      const groups = (this.catalog && this.catalog.groups) || []
+      for (let i = 0; i < groups.length; i++) {
+        if (groups[i] && groups[i].groupId === gid) return groups[i].labelZh || gid
+      }
+      return gid || ''
+    },
+    /**
+     * V1.1 §4.4：旧逐条入口只保留小类目录、归类说明与历史回查。     * 填充目标收敛到 9 个大类后，本入口停止生成填充草稿与写入正式值
+     * （服务端对任何小类目标返回 FILL_TARGET_NOT_GROUP，这里同步禁用入口）。
+     */
+    legacyEntryReadOnly () {
+      return true
+    },
     canOpenTransfer () {
-      return !!this.selectedItem && !!this.structureIdentity &&
+      return !this.legacyEntryReadOnly &&
+        !!this.selectedItem && !!this.structureIdentity &&
         !this.catalogInvalidReason && !this.versionConflict
     },
     canPreview () {
-      return !!this.selectedItem &&
+      return !this.legacyEntryReadOnly &&
+        !!this.selectedItem &&
         this.checkedSectionIds.length > 0 &&
         !this.catalogInvalidReason &&
         !this.versionConflict &&
@@ -542,7 +578,9 @@ export default {
     },
     /** 发起条件：目录有效、有身份、未在途、未处于未结算/待核对态。 */
     canStartAiFill () {
-      return !!this.catalog && !this.catalogInvalidReason &&
+      // V1.1：AI 填充已收敛到工作台（仅 9 个大类）；本入口不再生成小类草稿
+      return !this.legacyEntryReadOnly &&
+        !!this.catalog && !this.catalogInvalidReason &&
         !!this.structureIdentity && !this.aiFillInFlight &&
         !this.previewInFlight && !this.saveInFlight &&
         !this.submitUnsettled && !this.savePending &&
