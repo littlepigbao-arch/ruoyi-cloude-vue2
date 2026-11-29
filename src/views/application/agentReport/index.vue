@@ -94,6 +94,9 @@
         <div class="persist-card">
           <i class="el-icon-loading persist-card__icon"></i>
           <div class="persist-card__title">{{ persistTitle }}</div>
+          <!-- C5-D3 复审 P1：遮罩卡片同步展示批次进度事实（persistedCount/total，服务端事实通道），
+               执行期间用户在遮罩旁仍可读到真实进度 -->
+          <div v-if="batchPersistActive && batchPersistFact" class="persist-card__hint">{{ batchPersistFact }}</div>
           <div v-if="persistNote" class="persist-card__hint">{{ persistNote }}</div>
           <el-progress
             :percentage="persistProgress"
@@ -126,6 +129,7 @@
       :workbook="activeWorkbook"
       :workbook-id="currentDocumentId"
       :agent-workspace="agentWorkspaceAdapter"
+      :style="batchPersistPanelStyle"
       :agent-locked="agentLocked"
       :read-only="historyPreview || persistBusy"
       :visible.sync="aiPanelVisible"
@@ -289,7 +293,7 @@ import * as XLSX from 'xlsx'
 import { saveAs } from 'file-saver'
 import AiChatPanel from './components/AiChatPanel.vue'
 import DocumentList from './components/DocumentList.vue'
-import { agentWorkspace, activeAgent, getEffectBatches, reconcileEffect } from '@/api/ai/agent'
+import { agentWorkspace, activeAgent, getEffectBatches, reconcileEffect, getBatchPlan } from '@/api/ai/agent'
 import { executeControlledWrite, sameControlledSnapshot, sameControlledFormatSnapshot, sameControlledFormatTransition, sameControlledFilterSnapshot, sameControlledFilterTransition, sameControlledFormulaSnapshot, sameControlledFormulaTransition, sameControlledMergeSnapshot, sameControlledMergeTransition, sameControlledStructureSnapshot, sameControlledStructureTransition } from './controlled-write-executor'
 import {
   listWorkbooks, getWorkbook, saveWorkbook, deleteWorkbook, renameWorkbook,
@@ -416,6 +420,11 @@ export default {
       persistTitle: '正在保存表格…',
       persistProgressTimer: null,
       persistNote: '',
+      // C5-D3：批次计划产品级执行任务状态（persistBusy 遮罩的事实通道；进度只由服务端事实事件驱动，无定时器增长）
+      batchPersistActive: false,
+      batchPersistIdentity: null,
+      // C5-D3 复审 P1：遮罩卡片展示的批次进度事实（persistedCount/total，来自 reportFact 服务端投影）
+      batchPersistFact: '',
       suspendChangeCapture: false,
       historyPreview: false,
       largeDataMode: false,
@@ -437,7 +446,21 @@ export default {
     agentWorkspaceAdapter() {
       return { lock: this.lockAgentWorkspace, prepare: this.prepareAgentWorkspace, apply: this.applyAgentSnapshot,
         saved: this.refreshAgentDraft, reload: this.reloadAgentDraft, applyControlled: this.applyControlledWrite,
-        acceptControlled: this.acceptControlledResult, syncControlled: this.syncControlledResult, captureAuthorization: this.captureAgentAuthorization, captureReadSelection: this.captureReadSelection }
+        acceptControlled: this.acceptControlledResult, syncControlled: this.syncControlledResult, captureAuthorization: this.captureAgentAuthorization, captureReadSelection: this.captureReadSelection,
+        // C5-D3：批次计划产品级执行任务（runPersistTask 双收敛既有实现）与落盘事实核实编排（人工触发，不自动循环）
+        runBatchPersistTask: this.runBatchPersistTask, reconcileBatchPlanFacts: this.reconcileBatchPlanFacts,
+        // C5-D3 复审三轮 P1：取消终态本地接纳编排（服务端确认取消收敛后的草稿同步/版本核对/保护释放）
+        adoptCancelledBatchPlan: this.adoptCancelledBatchPlan }
+    },
+    /**
+     * C5-D3 复审 P1：批次运行期间（batchPersistActive）把 AI 助手面板容器（ai-chat-panel 根，
+     * 真实结构 .ai-chat-wrapper，样式表 z-index:2000）内联抬升到批次进度遮罩（.persist-mask
+     * 样式表 z-index:4000）之上（4001），保证执行期取消入口可点击。内联样式直接压过两处样式表
+     * 层级，不依赖级联顺序；遮罩仍覆盖表格区域（编辑/保存保护不变），面板内部危险控件由既有
+     * busy/operating/batchRunning 绑定自行禁用，不放开任何写路径。非批次持久任务不抬升。
+     */
+    batchPersistPanelStyle() {
+      return this.batchPersistActive ? { zIndex: 4001 } : null
     }
   },
   mounted() {
@@ -458,6 +481,9 @@ export default {
     this.autosaveTimer = null
     clearTimeout(this.persistProgressTimer)
     this.persistProgressTimer = null
+    // C5-D3：批次执行任务状态随页面销毁终止（迟到的协调器事实不再回填，B13）
+    this.batchPersistActive = false
+    this.batchPersistIdentity = null
     this.disposeUniver()
   },
   methods: {
@@ -1024,12 +1050,13 @@ export default {
       if (title) this.persistTitle = title
     },
 
-    /** 归一化任务描述：兼容既有字符串标题与携带 effectId 的描述对象（runPersistTask 签名保持 (title, executor) 不变）。 */
+    /** 归一化任务描述：兼容既有字符串标题、携带 effectId 的描述对象与 C5-D3 批次计划任务（batch 标记，
+     *  runPersistTask 签名保持 (title, executor) 不变）。 */
     persistTaskDescription(title) {
       if (title && typeof title === 'object') {
-        return { title: String(title.title || title.text || ''), effectId: title.effectId === undefined || title.effectId === null ? null : String(title.effectId) }
+        return { title: String(title.title || title.text || ''), effectId: title.effectId === undefined || title.effectId === null ? null : String(title.effectId), batch: title.batch === true }
       }
-      return { title: String(title || ''), effectId: null }
+      return { title: String(title || ''), effectId: null, batch: false }
     },
 
     /** 服务端批次进度视图 → 遮罩状态消息（展示 totalBatches/persistedCount/effectStatus 与检查点、核实信息）。 */
@@ -1112,12 +1139,12 @@ export default {
       this.cancelExcelImport()
       clearTimeout(this.autosaveTimer)
       this.autosaveTimer = null
-      // C4 切片 3：任务描述可携带 effectId；签名保持 (title, executor) 不变。
+      // C4 切片 3：任务描述可携带 effectId；签名保持 (title, executor) 不变。C5-D3：批次计划任务带 batch 标记。
       const desc = this.persistTaskDescription(title)
       this.persistBusy = true
       this.persistProgress = 5
       this.persistTitle = desc.title
-      this.persistNote = desc.effectId ? '' : '处理中（无批次计数）'
+      this.persistNote = desc.effectId ? '' : (desc.batch ? '批次计划执行中：进度为服务端批次事实（无定时增长），登记确认前无批次计数' : '处理中（无批次计数）')
       const startIdentity = this.workspaceIdentity()
       const update = (_percentage, nextTitle) => this.updatePersistProgress(null, nextTitle)
       let stopped = false
@@ -1139,17 +1166,21 @@ export default {
           const error = !execResult.ok ? execResult.error : (!trackResult.ok ? trackResult.error : null)
           if (error) {
             stopTracking()
-            this.persistTitle = desc.title.indexOf('提交') >= 0
-              ? '提交失败'
-              : (desc.title.indexOf('打开') >= 0 || desc.title.indexOf('切换') >= 0 ? '文件打开失败' : '保存失败')
-            this.persistNote = error && error.code ? '错误码：' + error.code : ''
+            // C5-D3：批次计划任务失败/取消文案（取消以 error.cancelled 标记，保护保持语义）
+            this.persistTitle = desc.batch
+              ? (error && error.cancelled === true ? '批量写入已停止（保护保持）' : '批量写入失败')
+              : (desc.title.indexOf('提交') >= 0
+                ? '提交失败'
+                : (desc.title.indexOf('打开') >= 0 || desc.title.indexOf('切换') >= 0 ? '文件打开失败' : '保存失败'))
+            this.persistNote = desc.batch ? String((error && error.message) || '') : (error && error.code ? '错误码：' + error.code : '')
             throw error
           }
-          // 完成真实锚点：任务真实完成（effectId 任务还须批次到达服务端终态）后才置 100。
+          // 完成真实锚点：任务真实完成（effectId 任务还须批次到达服务端终态；批次计划任务还须双收敛锚点齐备）后才置 100。
           this.persistProgress = 100
-          this.persistTitle = desc.title.indexOf('提交') >= 0
-            ? '提交完成'
-            : (desc.title.indexOf('打开') >= 0 || desc.title.indexOf('切换') >= 0 ? '文件打开完成' : '保存完成')
+          this.persistTitle = desc.batch ? '批量写入完成'
+            : (desc.title.indexOf('提交') >= 0
+              ? '提交完成'
+              : (desc.title.indexOf('打开') >= 0 || desc.title.indexOf('切换') >= 0 ? '文件打开完成' : '保存完成'))
           this.persistNote = ''
           return execResult.value
         })
@@ -1163,6 +1194,280 @@ export default {
             this.persistNote = ''
           }, 350)
         })
+    },
+
+    // ================= C5-D3：批次计划产品级进度与恢复（事实源=协调器事件携带的服务端投影） =================
+
+    /** 批次计划事实 → 遮罩状态文案：真实 persistedCount/totalBatches + 逐 Sheet 完成计数 + 服务端 actualProgress 事实。 */
+    buildBatchPlanStatusMessage(facts, extra) {
+      if (!facts || typeof facts !== 'object') return extra || ''
+      const total = Number(facts.totalBatches) || 0
+      const persisted = Number(facts.persistedCount) || 0
+      const parts = ['已保存 ' + persisted + '/' + total + ' 批（服务端事实）']
+      if (Array.isArray(facts.sheets) && facts.sheets.length) {
+        const completed = facts.sheets.filter(sheet => sheet && sheet.status === 'COMPLETED').length
+        parts.push('Sheet ' + completed + '/' + facts.sheets.length + ' 完成')
+      }
+      if (facts.actualProgress !== undefined && facts.actualProgress !== null) parts.push('服务端 actualProgress ' + facts.actualProgress + '%')
+      if (extra) parts.push(extra)
+      return parts.join('，')
+    },
+
+    /**
+     * 批次计划事实 → 产品级进度遮罩（B13：仅当前批次任务且工作区未切换时接纳；迟到/异工作区事实一律丢弃）。
+     * 进度条映射真实 persistedCount/totalBatches（逐 Sheet 已保存批数之和/整计划总批数），事件驱动、无定时器；
+     * 未收敛时封顶 99——服务器 actualProgress=100 仅作为事实记录进状态文案，执行器/本地接纳未收敛
+     * 绝不置 100、绝不显示成功（§5.2 双收敛锚点）。
+     */
+    applyBatchPersistProgress(facts) {
+      if (!facts || typeof facts !== 'object') return
+      if (!this.batchPersistActive || !this.batchPersistIdentity) return
+      if (!sameWorkspace(this, this.batchPersistIdentity)) return
+      const total = Number(facts.totalBatches), persisted = Number(facts.persistedCount)
+      const counted = !!facts.planId && Number.isFinite(total) && Number.isFinite(persisted) && total > 0 && persisted >= 0
+      let extra = ''
+      if (counted && persisted >= total) extra = '服务端账本已全部保存，等待执行收敛核实（未收敛不显示成功）'
+      else if (facts.phase === 'failed' || facts.phase === 'cancelled' || facts.phase === 'cancelling') extra = String(facts.message || '')
+      // C5-D3 复审 P1：遮罩卡片同步展示批次进度事实（persistedCount/total，与状态文案同源、不含客户端估算）
+      this.batchPersistFact = counted ? '已保存 ' + persisted + '/' + total + ' 批（服务端事实）' : ''
+      this.updatePersistProgress(counted ? Math.min(99, Math.round(persisted * 100 / total)) : null, this.buildBatchPlanStatusMessage(facts, extra))
+    },
+
+    /**
+     * C5-D3：批次计划产品级执行任务——沿用 runPersistTask 双收敛既有实现（不新建并行进度机制）：
+     * persistBusy/进度遮罩/失败收敛语义全部复用；executor=协调器 run()，进度只由 reportFact 事实通道驱动
+     * （无 effectId → 不启动 C4 批次轮询）。成功前独立复核双收敛锚点（执行器收敛 + 服务端计划终态 +
+     * 全 Sheet 收敛齐备才置成功）。本方法不触碰 agentLocked/agentSyncRequired——保护由调用方（面板）
+     * 与协调器失败语义承担，工作区切换（B13）后迟到事实由 applyBatchPersistProgress 丢弃。
+     */
+    runBatchPersistTask(description, runCoordinator) {
+      if (this.persistBusy) return Promise.reject(new Error('已有保存或提交任务正在进行'))
+      if (this.batchPersistActive) return Promise.reject(new Error('已有批次计划任务正在进行'))
+      if (typeof runCoordinator !== 'function') return Promise.reject(new Error('BATCH_PLAN_INVALID: 缺少批次协调执行器'))
+      this.batchPersistIdentity = this.workspaceIdentity()
+      this.batchPersistActive = true
+      this.batchPersistFact = ''
+      return this.runPersistTask(Object.assign({ title: '正在执行批量写入计划…' }, description, { batch: true }), async () => {
+        const result = await runCoordinator(facts => this.applyBatchPersistProgress(facts))
+        // 双收敛锚点兜底（协调器内部已核验，此处独立复核）：执行器收敛后仍须服务端计划终态 + 全 Sheet 收敛齐备才置成功
+        const plan = result && result.plan
+        const converged = !!plan && plan.status === 'COMPLETED' && plan.totalBatches > 0 && plan.persistedCount === plan.totalBatches &&
+          Array.isArray(plan.sheets) && plan.sheets.length > 0 &&
+          plan.sheets.every(sheet => !!sheet && sheet.status === 'COMPLETED' && sheet.totalBatches > 0 && sheet.persistedCount === sheet.totalBatches) &&
+          plan.sheets.reduce((sum, sheet) => sum + (sheet.persistedCount || 0), 0) === plan.persistedCount
+        if (!converged) throw new Error('RESULT_UNKNOWN: 批次计划结果未满足双收敛锚点（服务端计划终态或全 Sheet 收敛缺失），不显示成功，请核实计划状态')
+        return result
+      }).then(res => {
+        this.batchPersistActive = false
+        this.batchPersistIdentity = null
+        this.batchPersistFact = ''
+        return res
+      }, e => {
+        this.batchPersistActive = false
+        this.batchPersistIdentity = null
+        this.batchPersistFact = ''
+        throw e
+      })
+    },
+
+    /**
+     * C5-D3：批次计划落盘事实核实（人工触发，不自动循环）。逐个未完成 Sheet effect 调用服务端 reconcile
+     * （transportVersion:2，不带任何客户端事实声明），按服务端核实结果分类：
+     *  · 仍有 UNKNOWN（服务端无法核实）或 DISPATCHED（租约有效、服务端未隔离的在途批次，复审 P1）→
+     *    保持保护并提示（在途批次绝不标注"未落盘"），不接纳、不续派；
+     *  · 全计划已保存 → 计划级收敛核查（getBatchPlan 身份 + COMPLETED + persistedCount==totalBatches）
+     *    + 本地接纳（reload 跳过脏草稿保留——唯一本地差异是已服务端保存的批次）与最后完成 Sheet
+     *    检查点版本核对，齐备才释放保护并接纳；
+     *  · 存在已核实未落盘批次（PLANNED）→ 如实标注未落盘（不宣称回滚、不自动续派），保护保持。
+     * 复审 P1 计划级重查模式：全部 Sheet 本地已 COMPLETED（无待核实 Sheet）但计划级收敛未确认
+     * （如最终计划查询失败）时，不再拒绝——核实全部 effect Sheet（重查计划及最终检查点）后走上述
+     * 计划级收敛核查与接纳路径；查询再失败如实报错且核实入口保持可用（可重试）。
+     * 返回 {outcome, accepted, message, sheets}（sheets=合并服务端事实后的投影，供面板事实区更新）。
+     */
+    async reconcileBatchPlanFacts(plan) {
+      if (!plan || !plan.planId || !Array.isArray(plan.sheets) || !plan.sheets.length) throw new Error('BATCH_RECOVERY_INVALID: 缺少批次计划身份或 Sheet 清单，保持保护')
+      if (this.persistBusy) throw new Error('已有保存或提交任务正在进行，请稍后再核实')
+      const identity = this.workspaceIdentity()
+      this.agentSyncRequired = true
+      this.lockAgentWorkspace(true)
+      const pending = plan.sheets.filter(sheet => sheet && sheet.effectId && !(sheet.totalBatches > 0 && sheet.status === 'COMPLETED' && sheet.persistedCount === sheet.totalBatches))
+      // C5-D3 复审 P1：全部 Sheet 本地已 COMPLETED（无待核实 Sheet）但计划级收敛未确认（如最终计划查询失败）
+      // 时不再抛 BATCH_RECOVERY_INVALID 卡死恢复——进入计划级重查模式：核实全部持有 effect 身份的 Sheet
+      //（取服务端事实与最终检查点）→ 计划级收敛核查 → 既有接纳路径（reload+版本核对）；查询再失败如实
+      // 报错且核实入口保持可用（可重试）。
+      const targets = pending.length ? pending : plan.sheets.filter(sheet => sheet && sheet.effectId)
+      if (!targets.length) throw new Error('BATCH_RECOVERY_INVALID: 没有待核实的批次任务（全部 Sheet 已完成或尚未创建），保护保持')
+      const verified = []
+      for (const sheet of targets) {
+        const view = await reconcileEffect(sheet.effectId, 2)
+        if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，忽略旧核实响应，保护保持')
+        if (!view || typeof view !== 'object' || String(view.effectId) !== String(sheet.effectId)) throw new Error('RESULT_UNKNOWN: 核实响应身份与待核实 Sheet 不符，保持保护并核实')
+        verified.push({ sheetIndex: sheet.sheetIndex, view })
+      }
+      const merged = plan.sheets.map(sheet => {
+        const hit = verified.find(item => item.sheetIndex === sheet.sheetIndex)
+        if (!hit) return Object.assign({}, sheet)
+        const view = hit.view
+        const batches = Array.isArray(view.batches) ? view.batches : []
+        const complete = view.status === 'COMPLETED' && view.effectStatus === 'PERSISTED' && view.totalBatches > 0 && view.persistedCount === view.totalBatches
+        const hasUnknown = batches.some(batch => batch && String(batch.status).toUpperCase() === 'UNKNOWN')
+        // C5-D3 复审 P1：DISPATCHED（租约有效、服务端未隔离的在途批次）≠ 未落盘——与后端 reconcileRunLocked
+        // 语义一致（仅租约失效/deadline 过后才隔离在途批次），归为在途待核实（VERIFY_REQUIRED）并保持保护；
+        // 只有服务端明确核实为 PLANNED（无该批保存事实）才显示未落盘（STOPPED_UNSAVED）。
+        const hasDispatched = batches.some(batch => batch && String(batch.status).toUpperCase() === 'DISPATCHED')
+        return Object.assign({}, sheet, { totalBatches: view.totalBatches, persistedCount: view.persistedCount,
+          status: complete ? 'COMPLETED' : ((hasUnknown || hasDispatched) ? 'VERIFY_REQUIRED' : 'STOPPED_UNSAVED') })
+      })
+      const unresolved = merged.filter(sheet => sheet.status === 'VERIFY_REQUIRED')
+      if (unresolved.length) {
+        // 分原因措辞：UNKNOWN=无法核实；DISPATCHED=在途（租约有效，服务端未隔离）——均保持保护、中性
+        // 表述，绝不标注"未落盘"（无核实视图的遗留 VERIFY_REQUIRED Sheet 按无法核实归类，与既有口径一致）
+        const unknownSheets = [], inFlightSheets = []
+        for (const sheet of unresolved) {
+          const item = verified.find(v => v.sheetIndex === sheet.sheetIndex)
+          const batches = item && Array.isArray(item.view.batches) ? item.view.batches : []
+          const hasUnknown = batches.some(batch => batch && String(batch.status).toUpperCase() === 'UNKNOWN')
+          const hasDispatched = batches.some(batch => batch && String(batch.status).toUpperCase() === 'DISPATCHED')
+          if (!hasUnknown && hasDispatched) inFlightSheets.push(sheet.sheetIndex)
+          else unknownSheets.push(sheet.sheetIndex)
+        }
+        const parts = []
+        if (unknownSheets.length) parts.push('Sheet ' + unknownSheets.join('、') + ' 的批次无法由服务端草稿哈希核实（保持 UNKNOWN）')
+        if (inFlightSheets.length) parts.push('Sheet ' + inFlightSheets.join('、') + ' 存在在途批次（租约有效，服务端未隔离），请核实或等待')
+        return { outcome: 'UNKNOWN', accepted: false,
+          message: parts.join('；') + '；已保持保护，不接纳；请稍后重试核实或停止任务', sheets: merged }
+      }
+      const allComplete = merged.every(sheet => sheet.totalBatches > 0 && sheet.status === 'COMPLETED' && sheet.persistedCount === sheet.totalBatches)
+      if (!allComplete) {
+        const unsaved = merged.filter(sheet => sheet.status === 'STOPPED_UNSAVED')
+        const notCreated = merged.filter(sheet => !sheet.effectId || sheet.status === 'NOT_STARTED')
+        const parts = []
+        if (unsaved.length) parts.push('Sheet ' + unsaved.map(sheet => sheet.sheetIndex).join('、') + ' 存在未落盘批次（服务器无该批保存事实）')
+        if (notCreated.length) parts.push('Sheet ' + notCreated.map(sheet => sheet.sheetIndex).join('、') + ' 未开始执行')
+        return { outcome: 'PLANNED', accepted: false,
+          message: '已核实：' + parts.join('；') + '；已保存部分保留，未落盘部分不自动续派，保护保持', sheets: merged }
+      }
+      // 全计划已保存：计划级收敛核查（服务端终态锚点）→ 本地接纳（版本一致性锚点）→ 齐备才释放保护
+      const final = await getBatchPlan(plan.planId)
+      if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，忽略计划核实响应，保护保持')
+      if (!final || final.planId !== plan.planId || String(final.workbookId) !== String(identity.workbookId) || String(final.branchId) !== String(identity.branchId)) throw new Error('RESULT_UNKNOWN: 计划核实身份不符，保持保护并核实')
+      const finalSheets = Array.isArray(final.sheets) && final.sheets.length === merged.length &&
+        final.sheets.every(sheet => !!sheet && sheet.status === 'COMPLETED' && sheet.totalBatches > 0 && sheet.persistedCount === sheet.totalBatches)
+      if (final.status !== 'COMPLETED' || !(final.totalBatches > 0) || final.persistedCount !== final.totalBatches || !finalSheets) {
+        return { outcome: 'PLANNED', accepted: false,
+          message: '计划尚未收敛（status=' + (final && final.status) + '，' + (final && final.persistedCount) + '/' + (final && final.totalBatches) + ' 批），保持保护并核实；不显示成功', sheets: merged }
+      }
+      const last = verified.reduce((acc, item) => (!acc || item.sheetIndex > acc.sheetIndex) ? item : acc, null)
+      const checkpoint = last && last.view && last.view.checkpoint
+      if (!checkpoint || !Number.isInteger(checkpoint.savedDraftVersion) || typeof checkpoint.contentHash !== 'string' || !checkpoint.contentHash) {
+        throw new Error('RESULT_UNKNOWN: 核实响应缺少可核对的检查点版本，保持保护并核实')
+      }
+      const state = await this.reloadAgentDraft(() => sameWorkspace(this, identity), { skipPreserve: true })
+      if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，保持保护并核实')
+      if (state.draftVersion !== checkpoint.savedDraftVersion || state.loadedRevision !== checkpoint.contentHash) {
+        this.agentSyncRequired = true
+        this.lockAgentWorkspace(true)
+        throw new Error('RESULT_UNKNOWN: 本地接纳版本与服务器检查点不一致（draft ' + state.draftVersion + '/' + checkpoint.savedDraftVersion + '），保持保护并核实')
+      }
+      this.agentSyncRequired = false
+      this.lockAgentWorkspace(false)
+      return { outcome: 'PERSISTED', accepted: true,
+        message: '已按服务端核实接纳：全部 Sheet 已保存（' + final.persistedCount + '/' + final.totalBatches + ' 批），工作区保护已释放', sheets: merged }
+    },
+
+    /**
+     * C5-D3 复审三轮 P1（取消终态本地接纳编排）：服务端计划投影确认取消收敛（planStatus=CANCELLED）后，
+     * 本地在释放保护前必须齐备三项——服务器草稿同步、版本核对、接纳。复用 reconcileBatchPlanFacts 全
+     * PERSISTED 分支的既有采纳机制（reload 跳过脏草稿保留——唯一本地差异是已服务端保存的批次；最后完成
+     * Sheet 检查点 savedDraftVersion/contentHash 与 reload 后工作区核对，齐备才释放保护并接纳）。计划级
+     * 收敛核查按取消语义调整：取消计划终态为 CANCELLED 而非 COMPLETED，改为独立复核计划身份与服务端
+     * 权威终态仍为 CANCELLED；逐 effect 服务端核实确认无 UNKNOWN（服务端无法核实的批次）与在途
+     * DISPATCHED（租约有效未隔离）——存在任一即不接纳（保护保持、核实入口保留，可人工重试）。
+     * 触发时机由面板承担（cancelConverged 且本地尚未接纳时自动一次；verifyBatchRecovery 人工重试路由至此）。
+     * 不 persistBusy 门禁：取消收尾后产品级任务的 350ms 尾收口（persistBusy 仍 true）期间编排即可进行，
+     * 该窗口内并发保存已被 persistBusy 拒绝；并发批次任务由 batchPersistActive 拒绝。
+     * 返回 {outcome, accepted, message, sheets}（sheets=合并服务端事实后的投影，供面板事实区更新）。
+     */
+    async adoptCancelledBatchPlan(plan) {
+      if (!plan || !plan.planId || !Array.isArray(plan.sheets) || !plan.sheets.length) throw new Error('BATCH_RECOVERY_INVALID: 缺少批次计划身份或 Sheet 清单，保持保护')
+      if (this.batchPersistActive) throw new Error('已有批次计划任务正在进行，请稍后再核实')
+      const identity = this.workspaceIdentity()
+      this.agentSyncRequired = true
+      this.lockAgentWorkspace(true)
+      const targets = plan.sheets.filter(sheet => sheet && sheet.effectId)
+      if (!targets.length) throw new Error('BATCH_RECOVERY_INVALID: 计划投影缺少 effect 身份，无法核对服务器检查点，保持保护并核实')
+      const verified = []
+      for (const sheet of targets) {
+        const view = await reconcileEffect(sheet.effectId, 2)
+        if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，忽略旧核实响应，保护保持')
+        if (!view || typeof view !== 'object' || String(view.effectId) !== String(sheet.effectId)) throw new Error('RESULT_UNKNOWN: 核实响应身份与待核实 Sheet 不符，保持保护并核实')
+        verified.push({ sheetIndex: sheet.sheetIndex, view })
+      }
+      // 合并服务端事实（投影形状与 reconcileBatchPlanFacts 一致；非阻断 Sheet 保留取消投影状态——
+      // 已保存事实 + 未执行 Sheet 保留展示，不得清空；complete 以服务端核实为准，事实优先）
+      const merged = plan.sheets.map(sheet => {
+        const hit = verified.find(item => item.sheetIndex === sheet.sheetIndex)
+        if (!hit) return Object.assign({}, sheet)
+        const view = hit.view
+        const batches = Array.isArray(view.batches) ? view.batches : []
+        const complete = view.status === 'COMPLETED' && view.effectStatus === 'PERSISTED' && view.totalBatches > 0 && view.persistedCount === view.totalBatches
+        const hasUnknown = batches.some(batch => batch && String(batch.status).toUpperCase() === 'UNKNOWN')
+        const hasDispatched = batches.some(batch => batch && String(batch.status).toUpperCase() === 'DISPATCHED')
+        return Object.assign({}, sheet, { totalBatches: view.totalBatches, persistedCount: view.persistedCount,
+          status: complete ? 'COMPLETED' : ((hasUnknown || hasDispatched) ? 'VERIFY_REQUIRED' : (sheet.status || 'STOPPED_UNSAVED')) })
+      })
+      const unresolved = merged.filter(sheet => sheet.status === 'VERIFY_REQUIRED')
+      if (unresolved.length) {
+        // 与 reconcileBatchPlanFacts 同口径：UNKNOWN=无法核实；DISPATCHED=在途（租约有效，服务端未隔离）——
+        // 取消不豁免在途/未知核实，保护保持、核实入口保留，绝不接纳未核实事实
+        const unknownSheets = [], inFlightSheets = []
+        for (const sheet of unresolved) {
+          const item = verified.find(v => v.sheetIndex === sheet.sheetIndex)
+          const batches = item && Array.isArray(item.view.batches) ? item.view.batches : []
+          const hasUnknown = batches.some(batch => batch && String(batch.status).toUpperCase() === 'UNKNOWN')
+          const hasDispatched = batches.some(batch => batch && String(batch.status).toUpperCase() === 'DISPATCHED')
+          if (!hasUnknown && hasDispatched) inFlightSheets.push(sheet.sheetIndex)
+          else unknownSheets.push(sheet.sheetIndex)
+        }
+        const parts = []
+        if (unknownSheets.length) parts.push('Sheet ' + unknownSheets.join('、') + ' 的批次无法由服务端草稿哈希核实（保持 UNKNOWN）')
+        if (inFlightSheets.length) parts.push('Sheet ' + inFlightSheets.join('、') + ' 存在在途批次（租约有效，服务端未隔离），请核实或等待')
+        return { outcome: 'UNKNOWN', accepted: false,
+          message: parts.join('；') + '；已保持保护，不接纳；请稍后重试核实', sheets: merged }
+      }
+      // 计划级核查（取消语义）：身份 + 服务端权威终态仍为 CANCELLED（面板 planStatus 来自取消投影事件，
+      // 此处独立复核；若服务端终态已变化——如全部保存后计划实际收敛为 COMPLETED——取消接纳不适用，
+      // 如实报告并保留核实入口，由既有计划级核实路径接管）
+      const final = await getBatchPlan(plan.planId)
+      if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，忽略计划核实响应，保护保持')
+      if (!final || final.planId !== plan.planId || String(final.workbookId) !== String(identity.workbookId) || String(final.branchId) !== String(identity.branchId)) throw new Error('RESULT_UNKNOWN: 计划核实身份不符，保持保护并核实')
+      if (final.status !== 'CANCELLED') {
+        return { outcome: 'NOT_CANCELLED', accepted: false,
+          message: '计划服务端终态已变化（status=' + (final && final.status) + '），取消接纳不适用；已保持保护，请通过核实入口重新核实', sheets: merged }
+      }
+      // 最后完成 Sheet 检查点：persistedCount>0 的已核实 Sheet 中 sheetIndex 最大者（其检查点=服务器草稿
+      // 当前版本）；全计划未保存任何批次时服务器草稿=计划基线，取首个 effect Sheet 的基线检查点
+      // （续派 Sheet 的初始检查点继承上一 Sheet 终态，见协调器版本接续三元组）
+      const persistedViews = verified.filter(item => (item.view.persistedCount || 0) > 0)
+      const last = persistedViews.length
+        ? persistedViews.reduce((acc, item) => (!acc || item.sheetIndex > acc.sheetIndex) ? item : acc, null)
+        : verified.reduce((acc, item) => (!acc || item.sheetIndex < acc.sheetIndex) ? item : acc, null)
+      const checkpoint = last && last.view && last.view.checkpoint
+      if (!checkpoint || !Number.isInteger(checkpoint.savedDraftVersion) || typeof checkpoint.contentHash !== 'string' || !checkpoint.contentHash) {
+        throw new Error('RESULT_UNKNOWN: 核实响应缺少可核对的检查点版本，保持保护并核实')
+      }
+      const state = await this.reloadAgentDraft(() => sameWorkspace(this, identity), { skipPreserve: true })
+      if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，保持保护并核实')
+      if (state.draftVersion !== checkpoint.savedDraftVersion || state.loadedRevision !== checkpoint.contentHash) {
+        this.agentSyncRequired = true
+        this.lockAgentWorkspace(true)
+        throw new Error('RESULT_UNKNOWN: 本地接纳版本与服务器检查点不一致（draft ' + state.draftVersion + '/' + checkpoint.savedDraftVersion + '），保持保护并核实')
+      }
+      this.agentSyncRequired = false
+      this.lockAgentWorkspace(false)
+      const persistedTotal = merged.reduce((sum, sheet) => sum + (sheet.persistedCount || 0), 0)
+      return { outcome: 'CANCELLED_SYNCED', accepted: true,
+        message: '已取消并完成本地接纳：已保存部分（' + persistedTotal + ' 批）保留为事实，未执行批次不再派发，工作区保护已释放', sheets: merged }
     },
 
     /** 打开文档 */

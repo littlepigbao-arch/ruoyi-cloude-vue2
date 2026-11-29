@@ -60,7 +60,8 @@
       <!-- 消息列表 -->
       <div ref="body" class="ai-panel__body">
         <agent-task-panel ref="agent" :workbook-id="workbookId" :workspace="agentWorkspace"
-          @mode="agentMode = $event" @busy="agentBusy = $event" @ordinary-result="onOrdinaryResult" />
+          @mode="agentMode = $event" @busy="agentBusy = $event" @ordinary-result="onOrdinaryResult"
+          @batch-close-guard="batchCloseGuard = $event" />
         <div v-if="messages.length === 0" class="ai-empty">
           <i class="el-icon-chat-line-square"></i>
           <p>输入中文指令操纵表格，例如：</p>
@@ -197,6 +198,11 @@ export default {
       collapsed: false,
       agentMode: false,
       agentBusy: false,
+      // C5-D3 复审二轮 P2：批次专属关闭护栏信号（AgentTaskPanel 经 batch-close-guard 事件同步）。
+      // 仅批次计划存在且相位未收敛（registering/…/cancelling/VERIFY_REQUIRED/failed/未知）时为 true；
+      // completed/cancelled 收敛终态与无批次计划（普通 Agent 路径）恒为 false。close() 依据本信号
+      // 拒绝关闭——agentLocked 是共享工作区锁（普通受控任务运行期同样为 true），不再作为关闭依据。
+      batchCloseGuard: false,
       panelPos: { x: 80, y: 120 },
       messages: [],
       conversationId: null,
@@ -274,6 +280,17 @@ export default {
       this.persistState()
     },
     close() {
+      // C5-D3 复审二轮 P1：批次执行/待核实期间拒绝关闭面板——根 v-if="visible" 卸载会销毁
+      // AgentTaskPanel（beforeDestroy: generation++ / responseEpoch++），协调器票据失效并清空计划
+      // 状态，用户将同时失去取消与人工核实入口。文案风格与既有 clearMessages 的拒绝先例一致。
+      // C5-D3 复审二轮 P2 整改：护栏依据由 agentLocked（共享工作区锁，普通受控任务运行期同样为
+      // true）改为批次专属信号 batchCloseGuard（AgentTaskPanel 经 batch-close-guard 事件同步）。
+      // 批次守护期 = batchRunning（准备/登记/执行，含 prepare 等待且计划状态未写入的窗口）
+      // ∪ 非终态相位 ∪ cancelled 但仍有待核实事实（服务端可能仍 CANCELLING）；
+      // completed 或已核实收敛的 cancelled 放行。普通 Agent 运行期关闭恢复既有放行行为
+      // （销毁运行视图、服务端继续、可重开）——回归测试
+      // c5-d3-review2-close-guard-regression.cjs G1/G2/N/P1-A/P1-B/P1-C。
+      if (this.batchCloseGuard) { this.$message.warning('批量写入执行中或待核实，不能关闭面板'); return }
       this.$emit('update:visible', false)
     },
     onMockChange(v) {
