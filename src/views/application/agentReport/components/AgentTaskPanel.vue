@@ -85,16 +85,89 @@
     </template>
     <el-alert v-else-if="error" :title="error" type="warning" :closable="false" />
     <el-button v-if="syncRequired && !run" size="mini" :disabled="operating" @click="attach">重新核实工作区</el-button>
+    <div v-if="enabled && controlledWritesEnabled && workbookId" class="batch-plan-entry">
+      <el-button size="mini" :disabled="busy || operating || batchRunning" @click="openBatchProposalEntry">提案批量写入</el-button>
+      <template v-if="batchEntryOpen">
+        <p>数据来源为「预览分析结果（只读）」列表当前选中的分析结果（C1 制品值经分块接口读取全部行）；为每个"结果→目标"对指定目标 Sheet 与起始格。</p>
+        <p v-if="previewSelectedArtifact">结果：{{ previewSelectedArtifact.goal }} · {{ previewSelectedArtifact.rowCount }} 行 × {{ previewSelectedArtifact.columnCount }} 列 · 制品 {{ String(previewSelectedArtifact.selection.resultRef).slice(0, 8) }}</p>
+        <p v-else>请先在上方「预览分析结果（只读）」列表选择要提案的分析结果。</p>
+        <el-alert v-if="batchEntryError" :title="batchEntryError" type="warning" :closable="false" />
+        <ol class="batch-plan-sheets">
+          <li v-for="(pair, index) in batchEntryPairs" :key="'batch-entry-' + index">
+            目标 Sheet <el-select v-model="pair.sheetId" size="mini" :disabled="batchEntryBuilding" placeholder="选择目标 Sheet">
+              <el-option v-for="sheet in batchEntrySheetOptions" :key="sheet.sheetId" :value="sheet.sheetId" :label="sheet.name + '（' + sheet.sheetId + '）'" />
+            </el-select>
+            起始行 <el-input-number v-model="pair.startRow" size="mini" :min="0" :disabled="batchEntryBuilding" />
+            起始列 <el-input-number v-model="pair.startColumn" size="mini" :min="0" :disabled="batchEntryBuilding" />
+            <el-button v-if="batchEntryPairs.length > 1" size="mini" type="text" :disabled="batchEntryBuilding" @click="removeBatchProposalTarget(index)">移除</el-button>
+          </li>
+        </ol>
+        <el-button size="mini" :disabled="batchEntryBuilding || !batchEntrySheetOptions.length" @click="addBatchProposalTarget">添加目标</el-button>
+        <span>统一覆盖政策：</span>
+        <el-radio v-model="batchEntryOverwrite" label="empty-only" :disabled="batchEntryBuilding">empty-only（仅写入空白单元格）</el-radio>
+        <el-radio v-model="batchEntryOverwrite" label="confirmed" :disabled="batchEntryBuilding">confirmed（允许覆盖目标内已有内容）</el-radio>
+        <el-button size="mini" type="primary" :disabled="!previewSelectedArtifact || batchEntryBuilding || busy || operating || batchRunning" @click="buildBatchProposal">构建提案预览</el-button>
+        <template v-if="batchEntryPreview">
+          <p>已读取全部 {{ batchEntryPreview.rowCount }} 行组装（不做客户端截断；超限由服务端拒绝并透传消息）。</p>
+          <ol class="batch-plan-sheets">
+            <li v-for="item in batchEntryPreview.sheets" :key="'batch-entry-pv-' + item.sheetId + ':' + item.startRow + ':' + item.startColumn">
+              Sheet（{{ item.sheetId }}）· 范围 {{ item.range }} · {{ item.rowCount }} 行 × {{ item.columnCount }} 列 = {{ item.totalCells }} 格 · 预计 {{ item.batchCount }} 批<span v-if="item.rejectRows.length"> · 第 {{ item.rejectRows.join('、') }} 行值含 &lt;/&gt;，将被网关拒绝</span>
+            </li>
+          </ol>
+          <p>共 {{ batchEntryPreview.sheets.length }} 对目标 · 合计 {{ batchEntryPreview.totalCells }} 格 · 总批数预估 {{ batchEntryPreview.totalBatches }}。预算前置提示：请求体 ≤ 4 MiB、≤ 64 批、≤ 20 万格（以服务端为准，超限将被拒绝并透传消息）。</p>
+          <el-button size="mini" type="primary" :disabled="busy || operating || batchRunning" @click="confirmBatchProposalEntry">确认并生成批量写入计划</el-button>
+        </template>
+        <el-button size="mini" type="text" :disabled="batchEntryBuilding" @click="closeBatchProposalEntry">放弃提案</el-button>
+      </template>
+    </div>
+    <div v-if="batchProposal && !batchRunActive" class="batch-plan-confirmation">
+      <strong>批量写入计划确认（多 Sheet 一次确认整份计划）</strong>
+      <p>工作簿 {{ batchProposal.workbookId }} · 分支 {{ batchProposal.identityBranchId }} · 统一覆盖政策：{{ batchProposal.overwrite === 'confirmed' ? 'confirmed（允许覆盖目标内已有内容）' : 'empty-only（仅写入空白单元格）' }}；运行中不逐 Sheet、逐批重复确认，所有 Sheet 共用本次选定的覆盖政策。</p>
+      <ol class="batch-plan-sheets">
+        <li v-for="sheet in batchProposal.sheets" :key="sheet.sheetId + ':' + sheet.sheetIndex">Sheet {{ sheet.sheetIndex }}（{{ sheet.sheetId }}）· 范围 {{ sheet.range }} · {{ sheet.rowCount }} 行 × {{ sheet.columnCount }} 列 = {{ sheet.rowCount * sheet.columnCount }} 格 · 预计 {{ sheet.batchCount }} 批</li>
+      </ol>
+      <p>共 {{ batchProposal.sheets.length }} 张 Sheet · 合计 {{ batchProposal.totalCells }} 格 · 总批数预算 {{ batchProposal.totalBatches }}（以服务端登记后的真实批次清单为准）。</p>
+      <el-alert title="失败可能已有部分批次保存、不会自动回滚；已保存部分可核对。新增目标、扩大范围、改值或改政策必须重新确认。" type="warning" :closable="false" />
+      <el-button size="mini" type="primary" :disabled="busy || operating || batchRunning" @click="confirmBatchPlan">确认并分批执行整份计划</el-button>
+      <el-button size="mini" :disabled="batchRunning" @click="closeBatchProposal">放弃本次确认</el-button>
+    </div>
+    <div v-if="batchRunState" class="batch-plan-progress">
+      <!-- C5-D3 复审 P1：取消文案须与服务端收敛事实一致——CANCELLED（cancelConverged）不再声称「保护保持」；
+           CANCELLING / planStatus 缺失仍为「取消中（保护保持）」。
+           C5-D3 复审三轮 P1：取消收敛后本地接纳完成（cancelLocallyAdopted）才显示「已取消（本地已同步）」；
+           收敛但本地尚未接纳（保护保持、采纳编排未成功）显示「已取消（本地同步中）」。 -->
+      <strong>批次计划 {{ batchRunState.planId || '登记中' }} · {{ batchRunState.phase === 'completed' ? '完成' : batchRunState.phase === 'cancelled' ? (cancelLocallyAdopted ? '已取消（本地已同步）' : cancelConverged ? '已取消（本地同步中）' : '取消中（保护保持）') : batchRunState.phase === 'failed' ? '已停止（保持保护）' : '执行中' }}</strong>
+      <p>已保存批次 {{ batchRunState.persistedCount }}/{{ batchRunState.totalBatches }}（服务端真实进度，非定时增长）。</p>
+      <ol class="batch-plan-sheets">
+        <li v-for="sheet in batchRunState.sheets" :key="'run-' + sheet.sheetIndex">Sheet {{ sheet.sheetIndex }}（{{ sheet.sheetId }}）· {{ batchSheetStatusLabel(sheet.status) }} · 已保存 {{ sheet.persistedCount }}/{{ sheet.totalBatches }}<span v-if="sheet.range"> · 范围 {{ sheet.range }}</span></li>
+      </ol>
+      <p v-if="batchRunState.message">{{ batchRunState.message }}</p>
+      <el-alert v-if="batchError" :title="batchError" type="error" :closable="false" />
+      <el-button v-if="batchRunning" size="mini" :disabled="!batchCoordinator" @click="cancelBatchRun">停止派发并取消计划</el-button>
+      <el-button v-if="batchRecoveryAvailable" size="mini" type="warning" :disabled="operating || batchRunning" :loading="batchRecoveryBusy" @click="verifyBatchRecovery">核实批次落盘结果（人工触发）</el-button>
+    </div>
   </section>
 </template>
 
 <script>
-import { agentCapabilities, agentRequest, activeAgent, getAgent } from '@/api/ai/agent'
+import { agentCapabilities, agentRequest, activeAgent, getAgent, agentWorkspace, getBatchPlan } from '@/api/ai/agent'
 import { getArtifact, getArtifactChunks } from '@/api/ai/dataset'
 import { createOperationId } from '../change-capture'
 import ReadDisplayResult from './ReadDisplayResult.vue'
 import { classifyAiActions, submitControlledCall, createOrResolveControlledRun, resolveControlledCreation } from '../controlled-write-executor'
 const TERMINAL = ['COMPLETED', 'CANCELLED', 'FAILED']
+// C5-D2 复审 P2-05：批次计划运行的终态相位（与协调器 run() 三种收尾一一对应：completed=全部 Sheet
+// 收敛核实、cancelled=取消收敛停止、failed=停止并保持保护）。终态后 batchRunState 作为服务端事实
+// 继续展示，但不再阻塞下一份提案的确认区（同一工作区连续两份计划可进入确认）；其余相位
+// （registering/…/cancelling/heartbeat-degraded/未知）一律视为运行活跃——确认区保持隐藏，
+// CANCELLING（取消未收敛）绝不放行新确认，不破坏保护。
+const BATCH_TERMINAL_PHASES = ['completed', 'cancelled', 'failed']
+// C5-D2 批次计划确认界面的范围标签（仅展示；与服务端 cellName 同口径的 0 基行列 → A1）。
+function a1Cell(row, column) {
+  let name = '', c = column
+  do { name = String.fromCharCode(65 + c % 26) + name; c = Math.floor(c / 26) - 1 } while (c >= 0)
+  return name + (row + 1)
+}
 // C4 切片 4：结果制品有限预取。预览行数上界 N=50 行：初始预取走 C1 keyset 分页（服务端 CHUNK_ROWS=5000 行/页、
 // 一次一页），累计达 N 即停、nextCursor=null 提前收尾，绝不一次拉全量；"加载更多"一次点击恰续取一页（每页仍有界）。
 const RESULT_ARTIFACT_PREVIEW_ROWS = 50
@@ -125,7 +198,17 @@ export default {
     resultPreviewOpen: false, resultPreviewLoading: false, resultPreviewError: '', resultPreviewRef: '', resultPreviewMeta: null, resultPreviewColumns: [], resultPreviewRows: [], resultPreviewCursor: null, resultPreviewHasMore: false, resultPreviewEpoch: 0, resultPreviewPending: [], resultPreviewCapped: false,
     useAgent: false, allowOverwrite: false, run: null, events: [], error: '', answer: '', details: false,
     timer: null, heartbeatTimer: null, polling: false, operating: false, responseEpoch: 0, responseSequence: 0, acceptedStateSequence: 0,
-    clientId: createOperationId(), pendingRequest: null, pendingKind: null, creationUncertain: false }),
+    clientId: createOperationId(), pendingRequest: null, pendingKind: null, creationUncertain: false,
+    // C5-D2 批次计划：一次确认提案（冻结）与执行期事实状态。进度只由服务端事实事件驱动（persistedCount/total），
+    // 无定时器假增长；心跳由协调器内部负责。
+    batchProposal: null, batchProposalOpen: false, batchRunning: false, batchCoordinator: null, batchRunState: null, batchError: '', batchRecoveryBusy: false,
+    // C5-D3 复审三轮 P1（取消接纳）：batchAdoptBusy=采纳编排进行中（重入闸）；batchCancelAdopted=已接纳
+    //（幂等锚——接纳成功后重复投影/重复触发不再编排，直到 beginStateChange 复位或新计划确认）
+    batchAdoptBusy: false, batchCancelAdopted: false,
+    // C5-D2 复审 P1-1 提案入口构建状态：数据来源=只读分析结果列表当前选中项（previewSelectedArtifact），
+    // 目标 Sheet 清单来自工作区快照；与写回状态互不赋值，预览选中项仅作为提案数据源、不构成写回授权。
+    batchEntryOpen: false, batchEntryPairs: [], batchEntryOverwrite: 'empty-only', batchEntrySheetOptions: [],
+    batchEntryBuilding: false, batchEntryPreview: null, batchEntryError: '', batchEntryEpoch: 0 }),
   computed: { activeRun() { return !!(this.run && this.run.runId && !TERMINAL.includes(this.run.status)) },
     busy() { return this.activeRun || this.syncRequired }, statusLabel() { return this.label(this.run.status) },
     selectedArtifact() { return this.resultArtifacts.find(item => item.selection.resultRef === this.selectedResultRef) },
@@ -134,10 +217,95 @@ export default {
     resultPreviewRowLimit() { return RESULT_ARTIFACT_PREVIEW_ROWS },
     resultPreviewMoreLabel() { return this.resultPreviewHasMore && this.resultPreviewMeta ? '已加载前 ' + this.resultPreviewRows.length + ' 行（制品共 ' + (this.resultPreviewMeta.rowCount == null ? '未知' : this.resultPreviewMeta.rowCount) + ' 行），加载更多仅按页续取' : '' },
     resultPreviewDisplayRows() { return this.resultPreviewRows.slice(0, RESULT_ARTIFACT_PREVIEW_DISPLAY_ROWS) },
-    resultPreviewDisplayColumns() { return this.resultPreviewColumns.slice(0, RESULT_ARTIFACT_PREVIEW_DISPLAY_COLUMNS) } },
+    resultPreviewDisplayColumns() { return this.resultPreviewColumns.slice(0, RESULT_ARTIFACT_PREVIEW_DISPLAY_COLUMNS) },
+    // C5-D2 复审 P2-05：批次运行活跃态（非终态）。终态后 batchRunState 保留展示但不再阻塞确认区；
+    // 未知相位按活跃处理（保护优先）。
+    batchRunActive() { return !!this.batchRunState && !BATCH_TERMINAL_PHASES.includes(this.batchRunState.phase) },
+    // C5-D3 复审 P1（取消收敛区分）：planStatus 来自服务端计划投影（applyBatchEvent 写入）。
+    // CANCELLED = 服务端已确认取消收敛（BatchWriteService.projectPlan：计划原为 CANCELLING 且最后一个
+    // 子 run 也是 CANCELLED）；CANCELLING = 服务端仍在核实收口（保护保持）。
+    // planStatus 缺失/未知一律视为未收敛（保护优先）——不得仅凭 sheets 形状推断收敛：D1 的 CANCELLED
+    // 响应仍保留已创建 Sheet 的 effectId、已保存批数与 NOT_STARTED 的未开始 Sheet。
+    cancelConverged() { return !!this.batchRunState && this.batchRunState.planStatus === 'CANCELLED' },
+    // C5-D3 复审三轮 P1（取消终态本地接纳）：服务端确认取消收敛（cancelConverged）不等于本地已接纳——
+    // 接纳 = 采纳编排成功（服务器草稿同步 + 检查点版本核对 + 保护释放，编排本体在产品页
+    // workspace.adoptCancelledBatchPlan）。本地尚未接纳时 syncRequired 仍 true；接纳成功（保护释放）后本
+    // 计算属性才成立，驱动「已取消（本地已同步）」文案。
+    cancelLocallyAdopted() { return this.cancelConverged && !this.syncRequired },
+    // 取消采纳待办（自动触发条件，watch 过渡到 true 时执行一次采纳编排）：服务端已确认取消收敛、本地尚未
+    // 接纳（syncRequired 保持 + 未标记已接纳）、批次收尾已完成（batchRunning=false——收尾前触发改写
+    // batchRunState 会与协调器事实事件竞争）。人工重试走 verifyBatchRecovery 路由，不依赖本条件。
+    cancelAdoptionPending() {
+      const state = this.batchRunState
+      return !!state && !!state.planId && state.phase === 'cancelled' && this.cancelConverged &&
+        !this.batchCancelAdopted && this.syncRequired === true && this.batchRunning === false
+    },
+    // C5-D3 复审 P1「护栏漏掉两个时点」整改：批次关闭护栏改为「批次守护期」判定，覆盖批次准备、执行与
+    // 待核实全程；收敛结果放行，普通 Agent（无任何批次信号）保持放行。agentLocked 是共享工作区锁
+    // （普通受控任务运行期同样为 true），不得作为关闭面板依据。经 batch-close-guard 事件同步给
+    // AiChatPanel.close()；batchRunning / batchRunState / batchRecoveryAvailable / cancelConverged 任一变化
+    // 都必须重新发射（见 watch），否则 AiChatPanel 会持旧值误放行或误拦。
+    batchCloseGuard() {
+      // 时点一：批次准备/登记/执行中。confirmBatchPlan 在 workspace.prepare() 之前就置 batchRunning=true，
+      // 而 registering 计划状态要等 prepare 返回后才写入——该窗口 batchRunState 仍为空。仅凭相位判定会
+      // 漏判，关闭面板将销毁 AgentTaskPanel（generation++/responseEpoch++，协调器票据失效、计划无从追回）。
+      if (this.batchRunning) return true
+      const state = this.batchRunState
+      if (!state) return false
+      // 时点二之放行面：completed 表示计划全部保存并核实完毕 → 放行（P2-05 连续计划流：同一工作区可再确认）。
+      if (state.phase === 'completed') return false
+      // 时点二：取消后仍待核实。cancelled ≠ 服务端已收敛——协调器 run() 的 catch 终态会发 cancelled，
+      // 而服务端计划可能仍停在 CANCELLING（等待 reconcile 收敛）。服务端计划投影为 CANCELLED
+      // （cancelConverged，已确认收敛）也必须等本地接纳齐备（复审三轮 P1：服务器草稿同步 + 检查点版本
+      // 核对 + 保护释放——syncRequired 释放且标记已接纳）才放行；CANCELLING / planStatus 缺失 / 已收敛但
+      // 本地未接纳（保护优先）继续拒绝关闭——此时已保存部分仍需核实入口。
+      // 注意：不得凭「存在带 effectId 的 Sheet 未全部保存」推断未收敛——服务端 CANCELLED 投影同样保留
+      // 已创建 Sheet 的 effectId 与部分保存计数（D1 实际响应形状），收敛判定只认 planStatus。
+      if (state.phase === 'cancelled') return !this.cancelConverged || (this.syncRequired && !this.batchCancelAdopted)
+      // 其余非终态相位（registering/confirming/executing/cancelling/VERIFY_REQUIRED/failed）继续保护：
+      // failed 是「已停止但保护未释放」，人工核实通过前不得关闭；未枚举相位按既有保护优先约定处理。
+      return true
+    },
+    // C5-D3：人工核实入口可见性——批次计划停止（failed/cancelled）且已登记（planId）、存在待核实 Sheet
+    // （有 effect 身份且未全部保存）时提供入口；核实编排由产品页 workspace.reconcileBatchPlanFacts 承担。
+    // C5-D3 复审 P1：全部 Sheet 本地已 COMPLETED 但计划级收敛未确认（终态收敛失败后，如最终计划查询失败）
+    // 同样提供入口——产品页编排据此进入计划级重查模式（重查计划及最终检查点），重查成功前保护保持、
+    // 入口可重试；计划已完成（phase=completed）不提供入口。
+    batchRecoveryAvailable() {
+      const state = this.batchRunState
+      if (!state || !state.planId || this.batchRunning) return false
+      // C5-D3 复审三轮 P1（取消接纳）：服务端已确认取消收敛（planStatus=CANCELLED）且本地已完成接纳
+      //（保护释放）→ 无需核实入口；已保存的部分批次作为既成事实保留展示。收敛但本地尚未接纳（采纳编排
+      // 未成功，syncRequired 保护仍在）→ 保留核实入口（verifyBatchRecovery 路由到取消采纳编排，可人工重试）。
+      if (state.phase === 'cancelled' && this.cancelConverged) return this.syncRequired === true && !this.batchCancelAdopted
+      if (state.phase !== 'failed' && state.phase !== 'cancelled') return false
+      const sheets = state.sheets || []
+      if (sheets.some(sheet => sheet && sheet.effectId && !(sheet.totalBatches > 0 && sheet.status === 'COMPLETED' && sheet.persistedCount === sheet.totalBatches))) return true
+      return sheets.length > 0 && sheets.every(sheet => sheet && sheet.totalBatches > 0 && sheet.status === 'COMPLETED' && sheet.persistedCount === sheet.totalBatches)
+    } },
   watch: {
     workbookId() { this.resultNewSheet = false; this.resultSheetName = ''; this.attach() },
-    busy(value) { this.$emit('busy', value); if (value) this.workspace.lock(true) }
+    busy(value) { this.$emit('busy', value); if (value) this.workspace.lock(true) },
+    // C5-D3 复审二轮 P2：batchCloseGuard 事件化同步——deep 覆盖 applyBatchEvent 对 batchRunState 的
+    // 原地改写（planId/相位/逐 Sheet 进度）；batchRunState 各赋值点另有显式发射兜底，事件驱动路径不遗漏。
+    // C5-D3 复审 P1：护栏新增 batchRunning（准备期无 batchRunState）与 batchRecoveryAvailable（cancelled
+    // 是否有待核实事实）两个输入，必须同样事件化——否则输入变化而 batchRunState 未变时 AiChatPanel 持
+    // 旧值：准备期漏拦（batchRunning true 但未发射）、核实收敛后误拦（已放行但未发射 false）。
+    batchRunState: {
+      handler() { this.$emit('batch-close-guard', this.batchCloseGuard) },
+      deep: true
+    },
+    batchRunning() { this.$emit('batch-close-guard', this.batchCloseGuard) },
+    batchRecoveryAvailable() { this.$emit('batch-close-guard', this.batchCloseGuard) },
+    // C5-D3 复审 P1（取消收敛）：cancelConverged 是 batchCloseGuard 的独立输入（cancelled 分支由
+    // batchRecoveryAvailable 改为 !cancelConverged）。applyBatchEvent 原地写 planStatus 时 deep watch 已
+    // 覆盖；此处再显式监听，保证取消收敛的判定变化一定送达 AiChatPanel.close()（如 planStatus 由
+    // CANCELLING → CANCELLED 收敛瞬间放行），不依赖 batchRunState 引用是否变化。
+    cancelConverged() { this.$emit('batch-close-guard', this.batchCloseGuard) },
+    // C5-D3 复审三轮 P1（取消接纳自动触发）：服务端确认取消收敛且本地尚未接纳的待办成立（batchRunning
+    // 收尾完成后的过渡，或经核实的 planStatus=CANCELLED 到达）→ 自动执行一次采纳编排（幂等闸在
+    // adoptCancelledBatchPlan 内：进行中/已接纳直接短路；失败保持待办由核实入口人工重试，watch 不重放）。
+    cancelAdoptionPending(value) { if (value) this.adoptCancelledBatchPlan() }
   },
   async mounted() {
     try { const c = await agentCapabilities(); this.enabled = c.enabled; this.recoveryAvailable = c.recoveryAvailable;
@@ -159,6 +327,13 @@ export default {
       // C4 切片 4：会话切换/组件销毁同步中止结果制品预取（在途响应由 currentTicket 守卫丢弃）。
       this.resultPreviewEpoch++; this.resultPreviewOpen = false; this.resultPreviewLoading = false; this.resultPreviewError = ''
       this.resultPreviewRef = ''; this.resultPreviewMeta = null; this.resultPreviewColumns = []; this.resultPreviewRows = []; this.resultPreviewCursor = null; this.resultPreviewHasMore = false
+      // C5-D2：会话/工作簿切换时批次提案与执行期展示一并复位；在途协调器由 epoch 守卫自停（不回填、不误释放新上下文）。
+      this.batchProposal = null; this.batchProposalOpen = false; this.batchRunning = false; this.batchCoordinator = null; this.batchRunState = null; this.batchError = ''; this.batchRecoveryBusy = false
+      // C5-D3 复审三轮 P1：取消接纳状态一并复位（采纳闸与已接纳锚随会话/工作簿/新计划生命周期重置）
+      this.batchAdoptBusy = false; this.batchCancelAdopted = false
+      // C5-D3 复审二轮 P2：批次计划复位（会话/工作簿切换、销毁）→ 批次关闭护栏解除，显式发射 false。
+      this.$emit('batch-close-guard', this.batchCloseGuard)
+      this.batchEntryEpoch++; this.batchEntryOpen = false; this.batchEntryPairs = []; this.batchEntrySheetOptions = []; this.batchEntryPreview = null; this.batchEntryBuilding = false; this.batchEntryError = ''
     },
     stateTicket(runId = null) {
       return { generation: this.generation, epoch: this.responseEpoch, workbookId: this.workbookId, runId, sequence: ++this.responseSequence }
@@ -510,6 +685,433 @@ export default {
         throw e
       } finally { if (this.currentTicket(ticket)) this.operating = false }
     },
+    // ================= C5-D2 复审 P1-1：提案批量写入入口（任务书 §11 冻结设计） =================
+    /** 打开提案构建：目标 Sheet 清单来自工作区快照（既有 workspace 端点，只读）。
+     *  每对默认同名 Sheet（结果元数据带来源 Sheet 名时优先），否则回退首个 Sheet；A1 起始。 */
+    async openBatchProposalEntry() {
+      if (this.busy || this.operating || this.batchRunning) { this.batchEntryError = '已有任务或批次计划正在进行，不能新建批量写入提案'; return }
+      const ticket = this.stateTicket()
+      this.batchEntryOpen = true; this.batchEntryError = ''; this.batchEntryPreview = null; this.batchEntryPairs = []; this.batchEntrySheetOptions = []
+      try {
+        const state = await agentWorkspace(this.workbookId)
+        if (!this.currentTicket(ticket)) return
+        const snapshot = state && state.snapshot
+        const sheets = snapshot && snapshot.sheets && typeof snapshot.sheets === 'object' ? snapshot.sheets : {}
+        const order = Array.isArray(snapshot.sheetOrder) && snapshot.sheetOrder.length ? snapshot.sheetOrder : Object.keys(sheets)
+        this.batchEntrySheetOptions = order.filter(id => sheets[id]).map(id => ({ sheetId: id, name: (sheets[id] && sheets[id].name) || id }))
+        if (!this.batchEntrySheetOptions.length) { this.batchEntryError = '工作簿快照缺少 Sheet 清单，无法指定目标 Sheet'; return }
+        this.addBatchProposalTarget()
+      } catch (e) { if (this.currentTicket(ticket)) this.batchEntryError = '目标 Sheet 清单读取失败：' + (e && e.message ? e.message : e) }
+    },
+    /** 默认目标 Sheet：优先与结果来源同名（selection.sheetName/sourceSheetName），否则首个 Sheet。 */
+    defaultBatchTargetSheetId() {
+      const entry = this.previewSelectedArtifact
+      const sourceName = (entry && entry.selection && (entry.selection.sheetName || entry.selection.sourceSheetName)) || ''
+      const match = sourceName ? this.batchEntrySheetOptions.find(sheet => sheet.name === sourceName) : null
+      return (match || this.batchEntrySheetOptions[0] || {}).sheetId || ''
+    },
+    /** 添加目标（1-N 对）：默认取未被占用的目标（同名优先，其次按清单顺序），避免重复 Sheet 提案被拒。 */
+    addBatchProposalTarget() {
+      if (!this.batchEntrySheetOptions.length) { this.batchEntryError = '目标 Sheet 清单尚未加载'; return }
+      const used = new Set(this.batchEntryPairs.map(pair => pair.sheetId))
+      const sameName = this.defaultBatchTargetSheetId()
+      const free = this.batchEntrySheetOptions.find(sheet => !used.has(sheet.sheetId))
+      const fallback = sameName && !used.has(sameName) ? sameName : ((free || this.batchEntrySheetOptions[0]).sheetId)
+      this.batchEntryPairs.push({ sheetId: fallback, startRow: 0, startColumn: 0 })
+    },
+    removeBatchProposalTarget(index) {
+      if (this.batchEntryPairs.length <= 1) return
+      this.batchEntryPairs.splice(index, 1)
+    },
+    closeBatchProposalEntry() {
+      if (this.batchEntryBuilding) return
+      this.batchEntryOpen = false; this.batchEntryPreview = null; this.batchEntryPairs = []; this.batchEntryError = ''
+    },
+    /** 提案构建：getArtifactChunks 连续分页读取全部行（一次一页、游标回传、绝不客户端截断——超限由服务端
+     *  拒绝并透传消息）；行对象按列名组转矩形标量数组；值含 < / > 的行如实标注"将被网关拒绝"（D1 契约，不改写）。 */
+    async buildBatchProposal() {
+      const entry = this.previewSelectedArtifact
+      if (!entry || !entry.selection || !entry.selection.resultRef) { this.batchEntryError = '请先在「预览分析结果（只读）」列表选择要提案的分析结果'; return }
+      if (!this.batchEntryPairs.length || this.batchEntryPairs.some(pair => !pair || !String(pair.sheetId || '').trim())) { this.batchEntryError = '每对目标必须指定目标 Sheet'; return }
+      const ticket = this.stateTicket()
+      const epoch = ++this.batchEntryEpoch
+      const resultRef = String(entry.selection.resultRef)
+      this.batchEntryBuilding = true; this.batchEntryError = ''; this.batchEntryPreview = null
+      try {
+        const rows = []
+        let cursor = null
+        for (;;) {
+          const chunk = await getArtifactChunks(resultRef, cursor)
+          if (!this.currentTicket(ticket) || epoch !== this.batchEntryEpoch) return
+          const pageRows = chunk && Array.isArray(chunk.rows) ? chunk.rows : null
+          if (!pageRows) throw new Error('ARTIFACT_CHUNK_PAGE_INVALID: chunk 页缺少 rows 数组，提案构建中止')
+          if (!pageRows.length && chunk.nextCursor !== null && chunk.nextCursor !== undefined) throw new Error('ARTIFACT_CHUNK_PAGE_INVALID: chunk 页 0 行却声称仍有后续页，提案构建中止')
+          rows.push(...pageRows)
+          cursor = chunk.nextCursor === undefined ? null : chunk.nextCursor
+          if (cursor === null) break
+        }
+        if (!rows.length) throw new Error('BATCH_PLAN_INVALID: 所选结果没有数据行，无法构建批量写入提案')
+        const columns = this.resultArtifactColumns(rows)
+        if (!columns.length) throw new Error('BATCH_PLAN_INVALID: 结果行结构无法推断列名，无法组装矩形值')
+        const values = rows.map(row => columns.map(column => {
+          const cell = row && typeof row === 'object' && !Array.isArray(row) ? row[column] : null
+          return cell === undefined ? null : cell
+        }))
+        const rejectRows = []
+        values.forEach((row, index) => {
+          if (row.some(cell => typeof cell === 'string' && (cell.indexOf('<') >= 0 || cell.indexOf('>') >= 0))) rejectRows.push(index + 1)
+        })
+        const seen = new Set()
+        const sheets = []
+        let totalCells = 0, totalBatches = 0
+        for (const pair of this.batchEntryPairs) {
+          const sheetId = String(pair.sheetId || '').trim()
+          if (seen.has(sheetId)) throw new Error('BATCH_PLAN_INVALID: 目标 Sheet 重复（' + sheetId + '），每对目标必须指向不同 Sheet')
+          seen.add(sheetId)
+          const startRow = Number(pair.startRow), startColumn = Number(pair.startColumn)
+          if (!Number.isSafeInteger(startRow) || startRow < 0 || !Number.isSafeInteger(startColumn) || startColumn < 0) throw new Error('BATCH_WRITE_INVALID: 每对目标的起始行/列必须是非负整数')
+          const height = values.length, width = columns.length
+          const batchCount = Math.ceil(height / Math.max(1, Math.floor(1000 / width)))
+          totalCells += height * width
+          totalBatches += batchCount
+          sheets.push({ sheetId, startRow, startColumn, values, rowCount: height, columnCount: width, batchCount,
+            totalCells: height * width, range: a1Cell(startRow, startColumn) + ':' + a1Cell(startRow + height - 1, startColumn + width - 1), rejectRows })
+        }
+        this.batchEntryPreview = { resultRef, rowCount: values.length, sheets, totalCells, totalBatches }
+      } catch (e) {
+        if (this.currentTicket(ticket) && epoch === this.batchEntryEpoch) this.batchEntryError = e && e.message ? e.message : String(e)
+      } finally {
+        if (this.currentTicket(ticket) && epoch === this.batchEntryEpoch) this.batchEntryBuilding = false
+      }
+    },
+    /** 确认入口：把已构建预览按既有 proposeBatchPlan 冻结为提案（复用既有批次确认面板与执行路径）。 */
+    confirmBatchProposalEntry() {
+      if (!this.batchEntryPreview) { this.batchEntryError = '请先构建提案预览再确认'; return }
+      if (this.busy || this.operating || this.batchRunning) { this.batchEntryError = '已有任务或批次计划正在进行'; return }
+      const sheets = this.batchEntryPreview.sheets.map(item => ({ sheetId: item.sheetId, startRow: item.startRow, startColumn: item.startColumn, values: item.values }))
+      let proposal
+      try { proposal = this.proposeBatchPlan(sheets, this.batchEntryOverwrite) } catch (e) { this.batchEntryError = e.message; return }
+      this.batchEntryOpen = false; this.batchEntryPreview = null; this.batchEntryPairs = []; this.batchEntryError = ''
+      return proposal
+    },
+    // ================= C5-D2 批次计划：一次确认 + 逐 Sheet 状态 + 真实批次进度 =================
+    batchSheetStatusLabel(status) {
+      return ({ NOT_STARTED: '未开始', EXECUTING: '执行中', COMPLETED: '已完成', FAILED: '失败',
+        VERIFY_REQUIRED: '待核实', CANCELLING: '核实停止', CANCELLED: '已停止',
+        STOPPED_UNSAVED: '已停止（存在未落盘批次，不自动续派）' })[status] || status
+    },
+    /** 冻结提案入口：sheets = [{sheetId, startRow, startColumn, values:二维标量数组}]，overwrite ∈ {empty-only, confirmed}。
+     *  提案时深冻结 requestId/范围/值/统一覆盖政策；确认后登记请求只来自该冻结提案 + prepare() 基线。 */
+    proposeBatchPlan(sheets, overwrite) {
+      if (this.busy || this.operating || this.batchRunning) throw new Error('已有任务或批次计划正在进行，不能新建批量写入计划')
+      if (!this.enabled || !this.controlledWritesEnabled) throw new Error('批量写入入口未开启')
+      if (overwrite !== 'empty-only' && overwrite !== 'confirmed') throw new Error('覆盖政策必须是 empty-only 或 confirmed（B1 语义）')
+      if (!Array.isArray(sheets) || sheets.length < 1 || sheets.length > 30) throw new Error('BATCH_PLAN_INVALID: 仅支持 1-30 张 Sheet')
+      const identity = typeof this.workspace.captureAuthorization === 'function' ? this.workspace.captureAuthorization() : null
+      const identityBranchId = identity && identity.identity ? identity.identity.branchId : null
+      const seen = new Set()
+      const frozen = []
+      let totalBatches = 0, totalCells = 0
+      for (const sheet of sheets) {
+        if (!sheet || typeof sheet.sheetId !== 'string' || !sheet.sheetId.trim() || seen.has(sheet.sheetId)) throw new Error('BATCH_PLAN_INVALID: Sheet 重复或无效')
+        seen.add(sheet.sheetId)
+        if (!Number.isSafeInteger(sheet.startRow) || sheet.startRow < 0 || !Number.isSafeInteger(sheet.startColumn) || sheet.startColumn < 0) throw new Error('BATCH_WRITE_INVALID: startRow/startColumn 必须是非负整数')
+        const values = sheet.values
+        if (!Array.isArray(values) || !values.length || !Array.isArray(values[0]) || !values[0].length) throw new Error('BATCH_PLAN_INVALID: 矩形无效（缺少行/列数据）')
+        const width = values[0].length
+        if (width > 1000) throw new Error('WRITE_BUDGET_EXCEEDED: 矩形宽度超出 1000 列每批预算')
+        for (const row of values) {
+          if (!Array.isArray(row) || row.length !== width) throw new Error('BATCH_PLAN_INVALID: 行宽不一致')
+          for (const cell of row) {
+            if (!(cell === null || ['string', 'boolean'].includes(typeof cell) || (typeof cell === 'number' && Number.isFinite(cell)))) throw new Error('BATCH_PLAN_INVALID: 仅接受普通标量值（字符串/数字/布尔/null）')
+            if (typeof cell === 'string' && cell.trim().startsWith('=')) throw new Error('BATCH_PLAN_INVALID: 公式写入未开放')
+          }
+        }
+        const rowCount = values.length
+        const batchCount = Math.ceil(rowCount / Math.max(1, Math.floor(1000 / width))) // 与服务器切批同口径的预估
+        totalBatches += batchCount
+        totalCells += rowCount * width
+        frozen.push({ sheetId: sheet.sheetId, startRow: sheet.startRow, startColumn: sheet.startColumn,
+          values: JSON.parse(JSON.stringify(values)), rowCount, columnCount: width, batchCount,
+          range: a1Cell(sheet.startRow, sheet.startColumn) + ':' + a1Cell(sheet.startRow + rowCount - 1, sheet.startColumn + width - 1) })
+      }
+      this.batchProposal = { requestId: createOperationId(), workbookId: this.workbookId, identityBranchId, overwrite, sheets: frozen, totalBatches, totalCells }
+      this.batchProposalOpen = true
+      return this.batchProposal
+    },
+    closeBatchProposal() {
+      if (this.batchRunning) throw new Error('批次计划执行中，请先停止派发')
+      this.batchProposal = null; this.batchProposalOpen = false
+    },
+    /** 确认即执行：捕获授权 → prepare 基线 → 冻结登记请求 → 协调器 run。进度/逐 Sheet 状态只由服务端事实事件更新。 */
+    async confirmBatchPlan() {
+      const proposal = this.batchProposal
+      if (!proposal) { this.batchError = '请先创建批量写入计划提案'; return }
+      if (this.creationUncertain) { this.batchError = 'RESULT_UNKNOWN: 请先核实原创建请求'; return }
+      if (this.busy || this.operating || this.batchRunning) { this.batchError = '已有任务或批次计划正在进行'; return }
+      this.beginStateChange()
+      const ticket = this.stateTicket()
+      const identityTicket = { generation: this.generation, epoch: this.responseEpoch, workbookId: this.workbookId }
+      this.operating = true; this.batchError = ''; this.workspace.lock(true); this.syncRequired = true; this.batchRunning = true
+      // C5-D3 复审 P1：准备期（workspace.prepare() 等待窗口）batchRunning 已 true 而 batchRunState 仍为空。
+      // 同步发射守护信号，不等 watcher 微任务，避免关闭点击抢在事件同步之前被放行。
+      this.$emit('batch-close-guard', this.batchCloseGuard)
+      try {
+        const authorization = typeof this.workspace.captureAuthorization === 'function' ? this.workspace.captureAuthorization() : null
+        if (!authorization || !authorization.identity || String(authorization.identity.workbookId) !== String(this.workbookId)) throw new Error('WRITE_VERSION_CONFLICT: 工作区身份与当前页面不符，请重新确认批次计划')
+        // 批量写入的授权边界就是已确认的各 Sheet 矩形（服务端由登记 Sheet 派生 scopes；登记白名单不携带 writeScopes）
+        authorization.writeScopes = proposal.sheets.map(sheet => ({ sheetId: sheet.sheetId, range: sheet.range }))
+        const state = await this.workspace.prepare(authorization)
+        if (!this.currentTicket(ticket)) throw new Error('工作区已切换，保持保护')
+        if (String(state.branchId) !== String(proposal.identityBranchId)) throw new Error('WRITE_VERSION_CONFLICT: 分支已变化，请重新确认批次计划')
+        const request = { transportVersion: 2, requestId: proposal.requestId, workbookId: this.workbookId, branchId: state.branchId,
+          expectedDraftVersion: state.draftVersion, expectedBranchVersion: state.branchVersion, loadedRevision: state.loadedRevision,
+          overwrite: proposal.overwrite,
+          sheets: proposal.sheets.map(sheet => ({ sheetId: sheet.sheetId, startRow: sheet.startRow, startColumn: sheet.startColumn, values: sheet.values })) }
+        this.batchRunState = { phase: 'registering', planId: null, planStatus: null, message: '正在登记批次计划…',
+          workbookId: this.workbookId, branchId: state.branchId, overwrite: proposal.overwrite,
+          sheets: proposal.sheets.map((sheet, index) => ({ sheetIndex: index, sheetId: sheet.sheetId, range: sheet.range,
+            rowCount: sheet.rowCount, columnCount: sheet.columnCount, status: 'NOT_STARTED', persistedCount: 0, totalBatches: sheet.batchCount, runId: null, effectId: null })),
+          persistedCount: 0, totalBatches: proposal.totalBatches }
+        // C5-D3 复审二轮 P2：批次计划进入登记相位 → 批次关闭护栏生效，显式发射 true。
+        this.$emit('batch-close-guard', this.batchCloseGuard)
+        // 惰性装载批次协调器（独立模块；仅确认执行时加载，不影响既有只读/写回路径的装载面）。
+        // C5-D3：协调器事实事件 → 面板批次事实区（applyBatchEvent，既有）+ 产品级进度事实上报
+        // （经 workspace.runBatchPersistTask 的 reportFact 通道）。仅上报携带服务端投影（plan/progress）
+        // 或失败/取消收尾（且计划已登记）的事件；登记中不上报客户端估算值。
+        const { createBatchPlanCoordinator } = require('../batch-write-executor')
+        const startCoordinator = report => {
+          const coordinator = createBatchPlanCoordinator({ request, workspace: this.workspace,
+            isCurrent: () => this.currentTicket(identityTicket),
+            onEvent: event => {
+              this.applyBatchEvent(ticket, event)
+              const state = this.batchRunState
+              if (report && (event.plan || event.progress || ((event.phase === 'failed' || event.phase === 'cancelled') && state && state.planId))) report(this.batchPersistFact(event))
+            }, api: {} })
+          this.batchCoordinator = coordinator
+          return coordinator.run()
+        }
+        // C5-D3：批次执行纳入产品级 persistBusy/进度遮罩（runPersistTask 双收敛既有实现，不新建并行机制）；
+        // 工作区未提供该能力（旧沙盒/兜底）时按 D2 原语义直接运行，保护与事实区语义不变。
+        const result = typeof this.workspace.runBatchPersistTask === 'function'
+          ? await this.workspace.runBatchPersistTask({ title: '正在执行批量写入计划…' }, startCoordinator)
+          : await startCoordinator(null)
+        if (!this.currentTicket(ticket)) return
+        this.batchRunning = false; this.batchCoordinator = null
+        this.syncRequired = false
+        this.workspace.lock(false); this.$emit('busy', false)
+        this.batchProposal = null; this.batchProposalOpen = false
+        this.batchRunState = Object.assign({}, this.batchRunState, { phase: 'completed',
+          message: '全部 Sheet 已保存并核实：' + (result.plan ? result.plan.persistedCount + '/' + result.plan.totalBatches + ' 批' : this.batchRunState.message) })
+        // C5-D3 复审二轮 P2：批次计划干净收敛（completed 终态）→ 批次关闭护栏解除，显式发射 false。
+        this.$emit('batch-close-guard', this.batchCloseGuard)
+      } catch (e) {
+        // 失效工作区防护（D2 复审 P1-2）：清理协调器引用前先校验票据——迟到的旧任务完成/失败
+        // 不得清掉当前任务的协调器引用、运行态与 operating（batchRunState 等按 epoch/identity 条件清理）。
+        if (this.currentTicket(ticket)) {
+          this.batchRunning = false; this.batchCoordinator = null
+          // 服务端/结构化消息逐字透传，不做客户端改写；保护保持（syncRequired 不释放）
+          this.batchError = e.message
+        }
+      } finally { if (this.currentTicket(ticket)) this.operating = false }
+    },
+    /** C5-D3：协调器事件 → 产品级进度事实（来源=batchRunState 中已合并的服务端投影；不含客户端估算）。 */
+    batchPersistFact(event) {
+      const state = this.batchRunState || {}
+      return {
+        phase: event.phase || state.phase || '',
+        planId: state.planId || null,
+        totalBatches: state.totalBatches,
+        persistedCount: state.persistedCount,
+        actualProgress: event.progress && event.progress.actualProgress !== undefined && event.progress.actualProgress !== null ? event.progress.actualProgress : null,
+        sheets: Array.isArray(state.sheets) ? state.sheets.map(sheet => Object.assign({}, sheet)) : [],
+        message: event.message !== undefined ? event.message : ''
+      }
+    },
+    /** 协调器事实事件 → 展示状态（服务端计划投影为事实源；切换工作簿后旧事件一律丢弃）。 */
+    applyBatchEvent(ticket, event) {
+      if (!this.currentTicket(ticket) || !this.batchRunState) return
+      const view = this.batchRunState
+      if (event.plan && Array.isArray(event.plan.sheets)) {
+        view.planId = event.plan.planId || view.planId
+        view.totalBatches = event.plan.totalBatches
+        view.persistedCount = event.plan.persistedCount
+        view.sheets = event.plan.sheets.map(sheet => Object.assign({}, sheet))
+        view.planStatus = event.plan.status
+      }
+      if (event.progress && event.sheetIndex != null) {
+        const sheet = view.sheets[event.sheetIndex]
+        if (sheet) {
+          if (!sheet.runId && event.progress.runId) { sheet.runId = event.progress.runId; sheet.effectId = event.progress.effectId }
+          sheet.persistedCount = event.progress.persistedCount
+          if (event.phase === 'sheet-completed') sheet.status = 'COMPLETED'
+          else if (sheet.status === 'NOT_STARTED') sheet.status = 'EXECUTING'
+        }
+        view.persistedCount = view.sheets.reduce((sum, sheet) => sum + (sheet.persistedCount || 0), 0)
+      }
+      if (event.message !== undefined) view.message = event.message
+      // C5-D4 P1（取消竞态第二形态，wb10 实测 114-b12-second-variant）：终态相位一旦写入
+      //（completed/cancelled/failed，与 BATCH_TERMINAL_PHASES 一致），后续非终态相位事件
+      //（registering/confirming/executing/sheet-start/cancelling/heartbeat-degraded 等）不得降级覆盖
+      // phase——wb10 实测时序：run 终态（cancelled）先收尾（batchError 置位、batchRunning=false），
+      // 取消 POST 响应后到，迟到的 'cancelling' 事件曾把终态拉回非终态 → 取消采纳 watcher（要求
+      // phase==='cancelled'）与核实入口 batchRecoveryAvailable（要求 phase ∈ {failed,cancelled}）同时
+      // 失效、batchCloseGuard 锁死，工作区无 UI 收口路径。复审裁决依据：以核实后的服务端终态选择恢复
+      // 路径——相位保持既有终态；非终态事件中的事实字段（sheets/persistedCount/planStatus/message）仍按
+      // 现口径并入上方分支（取消响应 CANCELLED 投影到达即 cancelConverged 生效，采纳 watcher /
+      // 核实路由自然可达）。幂等锚兼容：新计划确认经 beginStateChange 置空 batchRunState、
+      // confirmBatchPlan 重建（phase 重新从 registering 起步）后本判定按新对象计算，复位路径不受影响；
+      // 终态→终态（重复 CANCELLED 投影、核实归一）与非终态→任意保持现行为。
+      const viewTerminal = BATCH_TERMINAL_PHASES.includes(view.phase)
+      if (event.phase && (!viewTerminal || BATCH_TERMINAL_PHASES.includes(event.phase))) view.phase = event.phase
+    },
+    async cancelBatchRun() {
+      const coordinator = this.batchCoordinator
+      if (!coordinator) return
+      try { await coordinator.requestCancel() } catch (e) { if (this.batchRunState) this.batchError = '取消请求提交失败：' + e.message + '；保护保持' }
+    },
+    /**
+     * C5-D3 人工核实入口（不自动循环）：核实编排与保护语义在产品页 workspace.reconcileBatchPlanFacts
+     * （reconcile 分类 / 计划级收敛核查 / reload+版本核对 / 保护释放）。面板仅提供入口、保持运行期保护
+     * （lock+syncRequired）并按核实结论更新事实区；失败与未接纳一律保持保护并如实透传消息。
+     * C5-D3 复审 P2：核实结论同步计划相位与汇总计数——接纳且全 Sheet 收敛 → completed；未接纳/未收敛
+     * → 相位保持既有终态，计数按服务端事实更新（面板不得停留在旧 failed 相位与旧计数）。
+     */
+    async verifyBatchRecovery() {
+      if (this.operating || this.batchRunning) return
+      const state = this.batchRunState
+      if (!state || !state.planId || typeof (this.workspace && this.workspace.reconcileBatchPlanFacts) !== 'function') {
+        this.batchError = '批次核实入口不可用（缺少产品页核实编排能力或计划身份），保护保持'
+        return
+      }
+      // C5-D3 复审三轮 P1（取消接纳人工重试）：服务端已确认取消收敛但本地尚未接纳 → 计划级核实编排
+      // （reconcileBatchPlanFacts 要求计划 COMPLETED 终态）对取消计划不适用，人工重试改走取消采纳编排
+      //（草稿同步 + 检查点版本核对 + 保护释放）；进行中/已接纳由编排幂等闸短路。
+      if (state.phase === 'cancelled' && this.cancelConverged && this.syncRequired &&
+        typeof (this.workspace && this.workspace.adoptCancelledBatchPlan) === 'function') {
+        this.batchRecoveryBusy = true
+        try { await this.adoptCancelledBatchPlan() } finally { this.batchRecoveryBusy = false }
+        return
+      }
+      const ticket = this.stateTicket()
+      this.operating = true
+      this.batchRecoveryBusy = true
+      this.workspace.lock(true)
+      this.syncRequired = true
+      try {
+        const outcome = await this.workspace.reconcileBatchPlanFacts({ planId: state.planId, sheets: (state.sheets || []).map(sheet => Object.assign({}, sheet)) })
+        if (!this.currentTicket(ticket)) return
+        if (outcome && Array.isArray(outcome.sheets)) {
+          const sheets = outcome.sheets
+          // C5-D3 复审 P2：核实结论必须同步计划相位与汇总计数——逐 Sheet 事实更新后面板不得再停留在
+          // 旧 failed 相位与旧计数。接纳且全 Sheet 收敛 → phase='completed'；未接纳/未收敛 → 相位保持
+          // 既有终态（failed/cancelled，如实"已停止（保持保护）"），计数按服务端事实如实更新。
+          const persistedCount = sheets.reduce((sum, sheet) => sum + ((sheet && sheet.persistedCount) || 0), 0)
+          const totalBatches = sheets.reduce((sum, sheet) => sum + ((sheet && sheet.totalBatches) || 0), 0)
+          const allComplete = sheets.length > 0 && sheets.every(sheet => sheet && sheet.totalBatches > 0 && sheet.status === 'COMPLETED' && sheet.persistedCount === sheet.totalBatches)
+          this.batchRunState = Object.assign({}, this.batchRunState, { sheets, message: outcome.message || '', persistedCount, totalBatches,
+            phase: outcome.accepted === true && allComplete ? 'completed' : this.batchRunState.phase })
+          // C5-D3 复审二轮 P2：核实结论同步相位后护栏信号显式发射——completed → false；failed/cancelled
+          // 保持 true（保护未释放，核实未通过前不得关闭面板）。
+          this.$emit('batch-close-guard', this.batchCloseGuard)
+        }
+        if (outcome && outcome.accepted === true) {
+          this.batchError = ''
+          this.syncRequired = false
+          this.workspace.lock(false)
+          this.$emit('busy', false)
+        } else {
+          this.batchError = (outcome && outcome.message) || '核实未收敛，保护保持'
+          // C5-D3 复审三轮 P1（取消收敛经核实到达）：取消相位且本次核实未接纳时，向服务端复核计划权威
+          // 终态——人工核实（reconcile 结算在途批次）可能已使服务端计划收敛为 CANCELLED（取消计划无
+          // COMPLETED 计划级核查路径，此处是取消收敛事实的唯一核实到达通道）；写入 planStatus 使
+          // cancelConverged/cancelAdoptionPending 生效。查询失败不覆盖本次核实结论（保护保持、入口保留，可重试）。
+          // C5-D3 复审四轮 P1（以核实后的服务端终态选择恢复路径）：终态复核不再限于 cancelled 相位——
+          // failed 相位（取消竞态后协调器收到 UNKNOWN 响应以 failed 收尾）同样复核；确认 CANCELLED 时
+          // 同步将本地相位归一为 cancelled（failed 来自 UNKNOWN 收尾、非服务端事实，以核实后的服务端
+          // 权威终态为准），取消采纳编排路由 / cancelAdoptionPending 自动 watcher（幂等锚
+          // batchCancelAdopted 保留防重入）与 batchCloseGuard 即随 cancelled 既有语义同轨生效——护栏在
+          // 接纳成功前保持、接纳成功后放行。服务端非 CANCELLED（PAUSED/EXECUTING/CANCELLING 等）时
+          // 相位保持既有终态：核实结论如实展示、保护保持、核实入口保留。
+          if (state.phase === 'cancelled' || state.phase === 'failed') {
+            try {
+              const final = await getBatchPlan(state.planId)
+              if (this.currentTicket(ticket) && final && final.planId === state.planId &&
+                String(final.workbookId) === String(this.workbookId) && final.status && this.batchRunState) {
+                if (this.batchRunState.planStatus !== final.status ||
+                  (final.status === 'CANCELLED' && this.batchRunState.phase !== 'cancelled')) {
+                  this.batchRunState = Object.assign({}, this.batchRunState, { planStatus: final.status,
+                    phase: final.status === 'CANCELLED' ? 'cancelled' : this.batchRunState.phase })
+                }
+                // 复核确认服务端 CANCELLED 且本地尚未接纳 → 路由到取消采纳编排：与 cancelled 既有分支
+                // 完全相同的内部路径 this.adoptCancelledBatchPlan()（batchRecoveryBusy 已随本次核实流程
+                // 持有至 finally；编排内 batchAdoptBusy/batchCancelAdopted 幂等闸防重入，自动 watcher
+                // 并发触发被同一闸短路，编排本体 index.vue 不变）。
+                if (final.status === 'CANCELLED' && !this.batchCancelAdopted &&
+                  typeof (this.workspace && this.workspace.adoptCancelledBatchPlan) === 'function') {
+                  await this.adoptCancelledBatchPlan()
+                  return
+                }
+              }
+            } catch (planError) { /* 计划终态复核失败：不覆盖核实结论，保护保持 */ }
+          }
+        }
+      } catch (e) {
+        if (this.currentTicket(ticket)) this.batchError = '核实失败：' + (e && e.message ? e.message : e) + '；保护保持'
+      } finally {
+        this.batchRecoveryBusy = false
+        if (this.currentTicket(ticket)) this.operating = false
+      }
+    },
+    /**
+     * C5-D3 复审三轮 P1（取消终态本地接纳，自动触发与人工重试共用入口）：服务端计划投影确认取消收敛
+     * （cancelConverged）且本地尚未接纳（syncRequired 保持、未标记已接纳）时，执行一次取消采纳编排——
+     * 编排本体在产品页 workspace.adoptCancelledBatchPlan（服务器草稿同步 → 最后完成 Sheet 检查点版本核对
+     * → 保护释放，复用 reconcileBatchPlanFacts 全 PERSISTED 分支既有接纳机制）。
+     * 幂等：进行中（batchAdoptBusy）或已接纳（batchCancelAdopted）直接短路；重复投影/重复触发不重复编排。
+     * 触发：watch(cancelAdoptionPending) 过渡到 true 自动一次；失败保持待办、关闭护栏继续阻塞、核实入口
+     * 保留（可人工重试），watch 不重放。成功前 batchCloseGuard=true（护栏由计算属性随 syncRequired 变化）。
+     */
+    async adoptCancelledBatchPlan() {
+      const state = this.batchRunState
+      if (!state || !state.planId || this.batchRunning || this.batchAdoptBusy || this.batchCancelAdopted) return
+      if (!(state.phase === 'cancelled' && this.cancelConverged && this.syncRequired)) return
+      if (!this.workspace || typeof this.workspace.adoptCancelledBatchPlan !== 'function') {
+        this.batchError = '取消接纳编排不可用（缺少产品页采纳能力），保护保持，可通过核实入口重试'
+        return
+      }
+      const ticket = this.stateTicket()
+      this.batchAdoptBusy = true
+      this.operating = true
+      this.workspace.lock(true)
+      this.syncRequired = true
+      try {
+        const outcome = await this.workspace.adoptCancelledBatchPlan({ planId: state.planId, sheets: (state.sheets || []).map(sheet => Object.assign({}, sheet)) })
+        if (!this.currentTicket(ticket)) return
+        if (outcome && Array.isArray(outcome.sheets)) {
+          const sheets = outcome.sheets
+          const persistedCount = sheets.reduce((sum, sheet) => sum + ((sheet && sheet.persistedCount) || 0), 0)
+          const totalBatches = sheets.reduce((sum, sheet) => sum + ((sheet && sheet.totalBatches) || 0), 0)
+          this.batchRunState = Object.assign({}, this.batchRunState, { sheets, persistedCount, totalBatches,
+            message: outcome.message || this.batchRunState.message })
+        }
+        if (outcome && outcome.accepted === true) {
+          this.batchError = ''
+          this.batchCancelAdopted = true
+          this.syncRequired = false
+          this.workspace.lock(false)
+          this.$emit('busy', false)
+        } else {
+          this.batchError = (outcome && outcome.message) || '取消接纳未完成，保护保持'
+        }
+      } catch (e) {
+        if (this.currentTicket(ticket)) this.batchError = '取消接纳失败：' + (e && e.message ? e.message : e) + '；保护保持，可通过核实入口重试'
+      } finally {
+        this.batchAdoptBusy = false
+        if (this.currentTicket(ticket)) this.operating = false
+        this.$emit('batch-close-guard', this.batchCloseGuard)
+      }
+    },
     async loadReadDisplayResults() {
       if (!this.run || this.run.status !== 'COMPLETED' ||
           !(this.run.plan && this.run.plan.steps.some(step => step.tool === 'read_display')) ||
@@ -637,4 +1239,6 @@ export default {
 .result-preview-grid { max-width: 100%; overflow: auto; }
 .result-preview-grid table { border-collapse: collapse; }
 .result-preview-grid th, .result-preview-grid td { border: 1px solid #dce4ee; padding: 3px 6px; white-space: pre-wrap; min-width: 32px; }
+.batch-plan-confirmation, .batch-plan-progress { margin-top: 8px; padding: 8px; border: 1px solid #e3d9b8; border-radius: 6px; background: #fffdf4; }
+.batch-plan-sheets { padding-left: 20px; margin: 6px 0; }
 </style>

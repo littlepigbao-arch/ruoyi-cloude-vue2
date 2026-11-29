@@ -1,0 +1,246 @@
+{
+  "fixture": "c4-large-fixture.xlsx",
+  "outputs": [
+    "G:/code/agentExcel/.tmp-c4-evidence/c4-large-fixture.xlsx",
+    "G:/code/agentExcel/ruoyi-cloude-vue2/public/c4-fixtures/c4-large-fixture.xlsx"
+  ],
+  "generatedAt": "2026-11-09T06:53:38.479Z",
+  "bytes": 13333760,
+  "sha256": "ca831fd5cb1c7ae968873904941846b7dec5231c25b9c3445f3655b37f2f3282",
+  "sizeRange": {
+    "minBytes": 10485760,
+    "maxBytes": 104857600,
+    "targetBytes": 13631488,
+    "note": "生成器按实测字节数自动调整 SheetA 行数/文本列数，落区间后定格"
+  },
+  "reproducibility": {
+    "seed": 20261109,
+    "fixedZipEntryDate": "2026-01-01T00:00:00.000Z",
+    "deflateLevel": 6,
+    "note": "固定种子 + 固定 zip 条目时间戳 + 无 docProps 时间戳；重复执行产物 sha256 应一致"
+  },
+  "budgetSafety": {
+    "sourceBytes": 13333760,
+    "backendMaxSourceBytes": 104857600,
+    "zipExpandedBytes": 32129396,
+    "backendMaxExpandedBytes": 536870912,
+    "compressionRatio": 2.41,
+    "backendMaxCompressionRatio": 100,
+    "totalCells": 517382,
+    "backendMaxTotalCells": 1000000,
+    "maxCellTextChars": 60,
+    "backendMaxCellTextChars": 32767
+  },
+  "sheets": {
+    "SheetA": {
+      "rowCount": 51437,
+      "columnCount": 10,
+      "dataRowCount": 51436,
+      "headerRowIndex": 0,
+      "rowIdColumnIndex": 1,
+      "rowIdColumnLetter": "B",
+      "rowIdPattern": "row-<0-based data row index>",
+      "textColumns": 6,
+      "firstRowIdCell": "B2",
+      "lastRowIdCell": "B51437",
+      "lastRowId": "row-51435"
+    },
+    "SheetB": {
+      "rowCount": 601,
+      "columnCount": 5,
+      "dataRowCount": 600,
+      "mixedChineseEnglish": true
+    },
+    "SheetC": {
+      "rowCount": 2,
+      "columnCount": 6,
+      "keyMatrixRowIndex": 0,
+      "formulaCell": "A2"
+    }
+  },
+  "backendSerialization": {
+    "text": "t=1，v 原样文本（前导零/日期样式文本均不转换）",
+    "boolean": "t=3，v true/false",
+    "numeric": "BigDecimal(<v 原文>) → stripTrailingZeros()；scale<0 → setScale(0) 折叠整数；否则 BigDecimal.toString()",
+    "precision": "29 位字面量不经过 float64，sheet XML 原始 <v> 注入；adjusted exponent=-1 → toString() 为 plain 原样",
+    "formula": "f 原样补 \"=\"，<v> 源缓存原样保留，绝不重算",
+    "expectValueEncoding": "expect.v：t=1 为字符串、t=2 为 JSON 十进制数字 token 的精确文本、t=3 为布尔"
+  },
+  "formulaCacheNote": "SheetC!A2 源缓存 13、预期不重算；真实算术值 123 * -45.75 = -5627.25，若任何环节重算，13 会变成 -5627.25",
+  "keyCells": [
+    {
+      "sheet": "SheetA",
+      "ref": "A1",
+      "rowIndex": 0,
+      "columnIndex": 0,
+      "expect": {
+        "t": 1,
+        "v": "seq"
+      },
+      "note": "第 0 行表头"
+    },
+    {
+      "sheet": "SheetA",
+      "ref": "B2",
+      "rowIndex": 1,
+      "columnIndex": 1,
+      "expect": {
+        "t": 1,
+        "v": "row-0"
+      },
+      "note": "第 1 列（0 基）首行编号"
+    },
+    {
+      "sheet": "SheetA",
+      "ref": "B3",
+      "rowIndex": 2,
+      "columnIndex": 1,
+      "expect": {
+        "t": 1,
+        "v": "row-1"
+      }
+    },
+    {
+      "sheet": "SheetA",
+      "ref": "B51437",
+      "rowIndex": 51436,
+      "columnIndex": 1,
+      "expect": {
+        "t": 1,
+        "v": "row-51435"
+      },
+      "note": "SheetA 最后一行编号，验证行数未被截断"
+    },
+    {
+      "sheet": "SheetA",
+      "ref": "I2",
+      "rowIndex": 1,
+      "columnIndex": 8,
+      "expect": {
+        "t": 2,
+        "v": "2.5"
+      },
+      "note": "普通小数数值"
+    },
+    {
+      "sheet": "SheetA",
+      "ref": "J2",
+      "rowIndex": 1,
+      "columnIndex": 9,
+      "expect": {
+        "t": 3,
+        "v": true
+      },
+      "note": "布尔"
+    },
+    {
+      "sheet": "SheetB",
+      "ref": "A1",
+      "rowIndex": 0,
+      "columnIndex": 0,
+      "expect": {
+        "t": 1,
+        "v": "序号"
+      }
+    },
+    {
+      "sheet": "SheetB",
+      "ref": "B2",
+      "rowIndex": 1,
+      "columnIndex": 1,
+      "expect": {
+        "t": 1,
+        "v": "行1-样例sample"
+      },
+      "note": "中英文混合"
+    },
+    {
+      "sheet": "SheetB",
+      "ref": "C2",
+      "rowIndex": 1,
+      "columnIndex": 2,
+      "expect": {
+        "t": 1,
+        "v": "中文描述第1行 mixed description EN"
+      },
+      "note": "中英文混合"
+    },
+    {
+      "sheet": "SheetC",
+      "ref": "A1",
+      "rowIndex": 0,
+      "columnIndex": 0,
+      "expect": {
+        "t": 2,
+        "v": "123"
+      },
+      "note": "负 scale 折叠整数：BigDecimal(\"123\") → 1.23E+2 → setScale(0) → \"123\""
+    },
+    {
+      "sheet": "SheetC",
+      "ref": "B1",
+      "rowIndex": 0,
+      "columnIndex": 1,
+      "expect": {
+        "t": 2,
+        "v": "-45.75"
+      }
+    },
+    {
+      "sheet": "SheetC",
+      "ref": "C1",
+      "rowIndex": 0,
+      "columnIndex": 2,
+      "expect": {
+        "t": 2,
+        "v": "0.12345678901234567890123456789"
+      },
+      "note": "29 位字面量：原始 <v> 注入，BigDecimal.toString() 原样 plain"
+    },
+    {
+      "sheet": "SheetC",
+      "ref": "D1",
+      "rowIndex": 0,
+      "columnIndex": 3,
+      "expect": {
+        "t": 1,
+        "v": "001"
+      },
+      "note": "文本，前导零保留"
+    },
+    {
+      "sheet": "SheetC",
+      "ref": "E1",
+      "rowIndex": 0,
+      "columnIndex": 4,
+      "expect": {
+        "t": 1,
+        "v": "2025-06-30"
+      },
+      "note": "文本，不是日期"
+    },
+    {
+      "sheet": "SheetC",
+      "ref": "F1",
+      "rowIndex": 0,
+      "columnIndex": 5,
+      "expect": {
+        "t": 2,
+        "v": "45838.99998842592"
+      },
+      "note": "1900 基准日期序列（2025-06-30 23:59:59）"
+    },
+    {
+      "sheet": "SheetC",
+      "ref": "A2",
+      "rowIndex": 1,
+      "columnIndex": 0,
+      "expect": {
+        "t": 2,
+        "v": "13",
+        "f": "=A1*B1"
+      },
+      "note": "公式格源缓存 13、预期不重算（真实算术 -5627.25）"
+    }
+  ]
+}
