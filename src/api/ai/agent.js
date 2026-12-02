@@ -66,6 +66,8 @@ export const registerBatchPlan = request => batchRequest('/batch-plans', request
 // 创建核实 POST /ai/agent/batch-plans/resolve-create：{transportVersion:2,requestId,workbookId,branchId,requestDigest}
 export const resolveBatchPlanCreation = query => batchRequest('/batch-plans/resolve-create', query, 'post')
 export const getBatchPlan = planId => batchRequest('/batch-plans/' + encodeURIComponent(planId), null, 'get')
+export const listBatchPlans = (workbookId, branchId, page = 1, pageSize = 20) =>
+  batchRequest('/batch-plans?workbookId=' + encodeURIComponent(workbookId) + '&branchId=' + encodeURIComponent(branchId) + '&page=' + encodeURIComponent(page) + '&pageSize=' + encodeURIComponent(pageSize), null, 'get')
 // 续派 POST /ai/agent/batch-plans/{planId}/sheets/{sheetIndex}：仅版本三元组 {transportVersion:2,
 // expectedDraftVersion,expectedBranchVersion,loadedRevision}
 export const continueBatchPlanSheet = (planId, sheetIndex, versions) =>

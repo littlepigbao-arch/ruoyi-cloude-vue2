@@ -18,6 +18,7 @@
  * 回执走批次端点而非 /controlled-results，接纳走 reload 而非 acceptControlledResult。
  */
 import { registerBatchPlan, resolveBatchPlanCreation, getBatchPlan, continueBatchPlanSheet, cancelBatchPlan, claimBatch, submitBatchReceipt, getAgent, agentRequest } from '@/api/ai/agent'
+import { inspectStoredBatchPlan } from './batch-plan-recovery'
 
 const BATCH_CONTRACT_VERSION = 1
 const HEARTBEAT_INTERVAL_MS = 20000
@@ -167,12 +168,12 @@ function cancelStopError() {
   error.cancelled = true
   return error
 }
-export function createBatchPlanCoordinator({ request, workspace, isCurrent = () => true, onEvent = () => {}, api = {} }) {
+export function createBatchPlanCoordinator({ request, workspace, isCurrent = () => true, onEvent = () => {}, api = {}, recovery = null }) {
   if (!request || request.transportVersion !== 2 || !Array.isArray(request.sheets) || !request.sheets.length) throw new Error('BATCH_PLAN_INVALID: 缺少有效的批次计划请求')
   if (!workspace || typeof workspace.applyControlled !== 'function') throw new Error('BATCH_PLAN_INVALID: 缺少工作区执行原语')
   const transport = Object.assign({ registerBatchPlan, resolveBatchPlanCreation, getBatchPlan, continueBatchPlanSheet, cancelBatchPlan, claimBatch, submitBatchReceipt, getAgent, agentRequest }, api)
   const state = {
-    phase: 'idle', planId: null, message: '', sheets: [], persistedCount: 0, totalBatches: 0,
+    phase: 'idle', planId: recovery ? recovery.planId : null, message: '', sheets: [], persistedCount: 0, totalBatches: 0,
     cancelRequested: false, cancelCalled: false, cancelled: false, cancelProjection: null, cancelCallError: null,
     stopped: false, stopError: null, heartbeatStopped: false, heartbeatFailures: 0,
     childRunId: null, childFence: null, listenerError: null
@@ -318,9 +319,28 @@ export function createBatchPlanCoordinator({ request, workspace, isCurrent = () 
     return ack
   }
   // ---- 接纳：服务器草稿已保存本批 → 独立接纳路径（reload + 版本探针与 checkpoint 核对） ----
+  // P1（复审）：恢复首次接纳与逐批接纳共用本路径，应用前必须复核身份与本地状态——在 reload 的 GET
+  // 等待期间若用户产生新编辑或工作区切换，不得覆盖本地、不得继续领取；失败保持保护。
+  function acceptBeforeApply(baselineFingerprint) {
+    return () => {
+      if (!isCurrent()) return false
+      // 工作区提供恢复基线原语时（产品路径必然提供）必须在应用前复核身份与本地指纹；
+      // 旧桩工作区没有该原语时退化为 isCurrent 复核，不虚构本地检查。
+      if (typeof workspace.captureBatchRecoveryState !== 'function') return true
+      const local = workspace.captureBatchRecoveryState()
+      if (!local || !local.identity) return false
+      if (String(local.identity.workbookId) !== String(request.workbookId) || String(local.identity.branchId) !== String(request.branchId)) return false
+      if (baselineFingerprint === undefined || baselineFingerprint === null || local.fingerprint !== baselineFingerprint) return false
+      return true
+    }
+  }
   async function acceptProgress(progress, accepted) {
     if (typeof workspace.reload !== 'function') throw stopError('工作区缺少接纳原语（reload），不得接纳草稿版本')
-    await workspace.reload(isCurrent, { skipPreserve: true })
+    const entry = typeof workspace.captureBatchRecoveryState === 'function' ? workspace.captureBatchRecoveryState() : null
+    if (entry && (!entry.identity || !entry.fingerprint || String(entry.identity.workbookId) !== String(request.workbookId) || String(entry.identity.branchId) !== String(request.branchId))) {
+      throw stopError('批次接纳前身份或本地基线不符，保持保护并核实')
+    }
+    await workspace.reload(isCurrent, { skipPreserve: true, beforeApply: acceptBeforeApply(entry && entry.fingerprint) })
     await requireCurrent('批次接纳')
     const probe = typeof workspace.captureAuthorization === 'function' ? await Promise.resolve(workspace.captureAuthorization()) : null
     if (!probe || !probe.identity || String(probe.identity.workbookId) !== String(request.workbookId) || String(probe.identity.branchId) !== String(request.branchId)) {
@@ -370,6 +390,7 @@ export function createBatchPlanCoordinator({ request, workspace, isCurrent = () 
       await requireCurrent('核实批次任务')
       if (!runView || runView.runId !== runId || String(runView.workbookId) !== String(request.workbookId) || String(runView.branchId) !== String(request.branchId)) throw stopError('批次任务核实身份不符，保持保护')
       if (runView.status !== 'EXECUTING') throw stopError('批次任务当前状态不可派发: ' + runView.status + '；请核实或取消，保持保护')
+      if (recovery && (!Number.isInteger(runView.deadline) || Date.now() >= runView.deadline)) throw stopError('未完成子任务已到截止期，不延长 deadline')
       if (!Number.isInteger(runView.fencingToken) || runView.fencingToken <= 0) throw stopError('批次任务栅栏无效，保持保护')
       state.childFence = runView.fencingToken
       // 服务器最新栅栏领取（GET run 的 fence，而非上一契约旧值）
@@ -461,16 +482,37 @@ export function createBatchPlanCoordinator({ request, workspace, isCurrent = () 
   // ---- 主流程 ----
   const run = async () => {
     try {
-      const registered = await register()
-      state.childRunId = registered.progress.runId
+      let recovered = null
+      if (recovery) {
+        const local = typeof workspace.captureBatchRecoveryState === 'function' ? workspace.captureBatchRecoveryState() : null
+        if (!local || local.clean !== true) throw stopError('本地存在未保存变化或恢复基线不可确认，请保留编辑后重新载入服务器草稿')
+        if (String(local.identity.workbookId) !== String(request.workbookId) || String(local.identity.branchId) !== String(request.branchId)) throw stopError('恢复工作区身份已变化')
+        recovered = await inspectStoredBatchPlan({ planId: recovery.planId, identity: { workbookId: request.workbookId, branchId: request.branchId }, api, isCurrent })
+        if (state.cancelRequested) { await performCancel(); throw cancelStopError() }
+        if (recovery.verifiedKey && recovered.key !== recovery.verifiedKey) throw stopError('人工确认后计划事实已变化，请重新核实再确认继续')
+        if (workspace.captureBatchRecoveryState().clean !== true) throw stopError('核实期间本地出现未保存变化，请先处理本地编辑')
+        request.expectedBranchVersion = recovered.expectedBranchVersion
+        request.expectedDraftVersion = recovered.checkpoint.savedDraftVersion
+        request.loadedRevision = recovered.checkpoint.contentHash
+        request.sheets = recovered.plan.sheets.map(s => ({ sheetId: s.sheetId }))
+        state.planId = recovered.plan.planId; state.totalBatches = recovered.plan.totalBatches
+        state.persistedCount = recovered.plan.persistedCount; state.sheets = recovered.plan.sheets.map(s => Object.assign({}, s))
+        emit({ phase: 'registered', plan: recovered.plan, message: '已核实原计划，仅继续未保存批次；不重新登记、不重做已保存前缀' })
+      }
+      const registered = recovered ? { plan: recovered.plan, progress: recovered.currentProgress } : await register()
+      state.childRunId = registered.progress ? registered.progress.runId : null
       startHeartbeat()
       const accepted = { loadedRevision: request.loadedRevision, draftVersion: request.expectedDraftVersion, branchVersion: request.expectedBranchVersion }
-      let previous = registered.progress
-      for (let sheetIndex = 0; sheetIndex < registered.plan.sheets.length; sheetIndex++) {
+      if (recovered) await acceptProgress({ checkpoint: recovered.checkpoint }, accepted)
+      let previous = recovered ? recovered.previous : registered.progress
+      const startIndex = recovered ? recovered.firstIndex : 0
+      for (let sheetIndex = startIndex; sheetIndex < registered.plan.sheets.length; sheetIndex++) {
         await requireCurrent('Sheet ' + sheetIndex + ' 续派')
         assertDispatchable('Sheet ' + sheetIndex + ' 续派')
         let progress
-        if (sheetIndex === 0) {
+        if (recovered && sheetIndex === startIndex && recovered.currentProgress) {
+          progress = recovered.currentProgress
+        } else if (sheetIndex === 0) {
           progress = registered.progress
         } else {
           // 版本接续（§9.2 冻结项）：expectedDraftVersion/loadedRevision 取上一 Sheet 终态 checkpoint，
@@ -516,4 +558,13 @@ export function createBatchPlanCoordinator({ request, workspace, isCurrent = () 
     state, // 只读事实：phase/planId/sheets/persistedCount/totalBatches/cancelRequested/stopped…
     estimateBatchCount
   }
+}
+
+/** Resume an existing authoritative plan: identity only; no values, register, or prepare path. */
+export function createBatchRecoveryCoordinator({ planId, identity, verifiedKey, workspace, isCurrent, onEvent, api }) {
+  if (!planId || !identity) throw new Error('BATCH_RECOVERY_INVALID: 缺少原计划身份')
+  return createBatchPlanCoordinator({
+    request: { transportVersion: 2, workbookId: identity.workbookId, branchId: identity.branchId, sheets: [{ sheetId: '__recovery_identity_only' }] },
+    recovery: { planId, verifiedKey }, workspace, isCurrent, onEvent, api
+  })
 }

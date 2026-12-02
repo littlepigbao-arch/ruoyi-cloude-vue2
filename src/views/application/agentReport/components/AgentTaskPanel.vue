@@ -131,6 +131,26 @@
       <el-button size="mini" type="primary" :disabled="busy || operating || batchRunning" @click="confirmBatchPlan">确认并分批执行整份计划</el-button>
       <el-button size="mini" :disabled="batchRunning" @click="closeBatchProposal">放弃本次确认</el-button>
     </div>
+    <div v-if="workbookId" class="batch-plan-discovery">
+      <el-button size="mini" :disabled="operating || batchRunning || batchPlansLoading" @click="loadBatchPlans(1)">查找当前分支最近批次计划</el-button>
+      <p v-if="batchPlansError">{{ batchPlansError }}</p>
+      <ol v-if="batchPlans.length">
+        <li v-for="plan in batchPlans" :key="plan.planId">
+          {{ batchPlanLifecycleLabel(plan.status) }} · {{ plan.sheets.length }} 张表 · {{ plan.overwrite === 'confirmed' ? '允许覆盖原目标' : '仅写空白目标' }} · 已保存 {{ plan.persistedCount }}/{{ plan.totalBatches }} 批
+          <small>计划编号：{{ plan.planId }}</small>
+          <p v-for="sheet in plan.sheets" :key="sheet.sheetIndex">{{ sheet.sheetId }} · {{ sheet.range }}</p>
+          <el-button size="mini" :disabled="operating || batchRunning" @click="inspectRecoveredBatchPlan(plan.planId)">人工核实此计划</el-button>
+        </li>
+      </ol>
+      <template v-if="batchPlansTotal">
+        <span>第 {{ batchPlansPage }} 页 · 共 {{ batchPlansTotal }} 份计划</span>
+        <el-button size="mini" :disabled="operating || batchRunning || batchPlansLoading || batchPlansPage <= 1" @click="loadBatchPlans(batchPlansPage - 1)">上一页</el-button>
+        <el-button size="mini" :disabled="operating || batchRunning || batchPlansLoading || batchPlansPage * 20 >= batchPlansTotal" @click="loadBatchPlans(batchPlansPage + 1)">下一页</el-button>
+      </template>
+      <p v-if="batchResumeReady">原计划已核实。继续只执行未保存批次；已保存部分保留，不重新登记。当前本地编辑须先处理并重新打开服务器草稿。</p>
+      <el-button v-if="batchResumeReady" size="mini" type="warning" :disabled="operating || batchRunning || !enabled || !controlledWritesEnabled" @click="resumeRecoveredBatchPlan">确认继续剩余批次</el-button>
+      <el-button v-if="batchRecoveryBoundPlanId && batchRecoveryBoundPlanId === batchSelectedPlanId && batchRunState && !batchRunning" size="mini" :disabled="operating || batchAdoptBusy" @click="stopRecoveredBatchPlan">停止此计划并核实</el-button>
+    </div>
     <div v-if="batchRunState" class="batch-plan-progress">
       <!-- C5-D3 复审 P1：取消文案须与服务端收敛事实一致——CANCELLED（cancelConverged）不再声称「保护保持」；
            CANCELLING / planStatus 缺失仍为「取消中（保护保持）」。
@@ -150,7 +170,7 @@
 </template>
 
 <script>
-import { agentCapabilities, agentRequest, activeAgent, getAgent, agentWorkspace, getBatchPlan } from '@/api/ai/agent'
+import { agentCapabilities, agentRequest, activeAgent, getAgent, agentWorkspace, getBatchPlan, listBatchPlans, cancelBatchPlan, getEffectBatches } from '@/api/ai/agent'
 import { getArtifact, getArtifactChunks } from '@/api/ai/dataset'
 import { createOperationId } from '../change-capture'
 import ReadDisplayResult from './ReadDisplayResult.vue'
@@ -202,6 +222,8 @@ export default {
     // C5-D2 批次计划：一次确认提案（冻结）与执行期事实状态。进度只由服务端事实事件驱动（persistedCount/total），
     // 无定时器假增长；心跳由协调器内部负责。
     batchProposal: null, batchProposalOpen: false, batchRunning: false, batchCoordinator: null, batchRunState: null, batchError: '', batchRecoveryBusy: false,
+    batchPlans: [], batchPlansTotal: 0, batchPlansPage: 1, batchPlansLoading: false, batchPlansError: '', batchDiscoveryEpoch: 0, batchSelectedPlanId: null, batchResumeReady: null,
+    batchRecoveryOperation: null, batchRecoveryBoundPlanId: null,
     // C5-D3 复审三轮 P1（取消接纳）：batchAdoptBusy=采纳编排进行中（重入闸）；batchCancelAdopted=已接纳
     //（幂等锚——接纳成功后重复投影/重复触发不再编排，直到 beginStateChange 复位或新计划确认）
     batchAdoptBusy: false, batchCancelAdopted: false,
@@ -210,6 +232,10 @@ export default {
     batchEntryOpen: false, batchEntryPairs: [], batchEntryOverwrite: 'empty-only', batchEntrySheetOptions: [],
     batchEntryBuilding: false, batchEntryPreview: null, batchEntryError: '', batchEntryEpoch: 0 }),
   computed: { activeRun() { return !!(this.run && this.run.runId && !TERMINAL.includes(this.run.status)) },
+    batchRecoveryIdentityKey() {
+      const id = this.workspace && typeof this.workspace.getIdentity === 'function' ? this.workspace.getIdentity() : { workbookId: this.workbookId }
+      return JSON.stringify({ workbookId: id.workbookId, branchId: id.branchId, generation: id.generation })
+    },
     busy() { return this.activeRun || this.syncRequired }, statusLabel() { return this.label(this.run.status) },
     selectedArtifact() { return this.resultArtifacts.find(item => item.selection.resultRef === this.selectedResultRef) },
     previewSelectedArtifact() { return this.previewResultArtifacts.find(item => item.selection.resultRef === this.previewSelectedRef) },
@@ -284,6 +310,7 @@ export default {
       return sheets.length > 0 && sheets.every(sheet => sheet && sheet.totalBatches > 0 && sheet.status === 'COMPLETED' && sheet.persistedCount === sheet.totalBatches)
     } },
   watch: {
+    batchRecoveryIdentityKey() { this.resetRecoveryIdentity() },
     workbookId() { this.resultNewSheet = false; this.resultSheetName = ''; this.attach() },
     busy(value) { this.$emit('busy', value); if (value) this.workspace.lock(true) },
     // C5-D3 复审二轮 P2：batchCloseGuard 事件化同步——deep 覆盖 applyBatchEvent 对 batchRunState 的
@@ -320,9 +347,169 @@ export default {
   },
   beforeDestroy() { this.generation++; this.beginStateChange() },
   methods: {
+    hasRecoveryReplaceConsent(approval) {
+      return !!approval && approval.planId === this.batchRecoveryBoundPlanId && approval.identity === this.batchRecoveryIdentityKey &&
+        !!approval.fingerprint && this.workspace.captureBatchRecoveryState().fingerprint === approval.fingerprint
+    },
+    async refreshRecoveredFacts() {
+      const ticket = this.batchDiscoveryTicket(this.batchRecoveryBoundPlanId)
+      this.operating = true
+      try {
+        const plan = await getBatchPlan(ticket.planId)
+        if (!this.currentBatchDiscovery(ticket)) return
+        const identity = this.workspace.getIdentity()
+        if (plan.planId !== ticket.planId || String(plan.workbookId) !== String(identity.workbookId) || String(plan.branchId) !== String(identity.branchId)) throw new Error('核实计划身份不符')
+        let unresolved = false
+        for (const s of plan.sheets) if (s.effectId) {
+          const effect = await getEffectBatches(s.effectId)
+          if (!this.currentBatchDiscovery(ticket)) return
+          if (effect.runId !== s.runId || effect.effectId !== s.effectId || String(effect.workbookId) !== String(identity.workbookId) || String(effect.branchId) !== String(identity.branchId)) throw new Error('核实 effect 身份不符')
+          unresolved = unresolved || effect.batches.some(b => ['UNKNOWN', 'DISPATCHED'].includes(b.status))
+        }
+        this.batchRunState = { ...plan, planStatus: plan.status, phase: ['CANCELLED', 'CANCELLING'].includes(plan.status) ? 'cancelled' : 'failed',
+          message: '已读取服务器事实（' + plan.persistedCount + '/' + plan.totalBatches + ' 批）' + (unresolved ? '，仍有待核实或在途批次' : '') + '；本地未保存编辑保留，暂不载入服务器草稿' }
+        this.batchError = '请先保留编辑并重新打开服务器草稿，再继续或接纳；不会自动保存或丢弃'
+      } catch (e) { if (this.currentBatchDiscovery(ticket)) this.batchError = e.message }
+      finally { if (this.currentBatchDiscovery(ticket)) this.operating = false }
+    },
+    batchPlanLifecycleLabel(status) {
+      return ({ ACTIVE: '未完成', VERIFY_REQUIRED: '待核实', CANCELLING: '停止中', CANCELLED: '已停止', COMPLETED: '已完成', FAILED: '已失败', EXPIRED: '已过期' })[status] || '状态待核实'
+    },
+    resetBatchDiscovery() {
+      this.batchDiscoveryEpoch++; this.batchPlans = []; this.batchPlansTotal = 0; this.batchPlansPage = 1
+      this.batchPlansLoading = false; this.batchPlansError = ''; this.batchSelectedPlanId = null; this.batchResumeReady = null
+      this.batchRecoveryOperation = null
+      this.batchRecoveryBoundPlanId = null
+    },
+    resetRecoveryIdentity() {
+      const old = this.batchRecoveryOperation
+      const ownsOld = old && old.identity !== this.batchRecoveryIdentityKey && (!this.batchCoordinator || this.batchCoordinator === old.coordinator)
+      this.resetBatchDiscovery()
+      if (ownsOld) {
+        // Initialize a new branch's local view; never release workspace locks or touch a newer coordinator.
+        this.operating = false; this.batchRunning = false; this.batchCoordinator = null; this.batchRecoveryBusy = false
+        this.batchAdoptBusy = false; this.batchCancelAdopted = false; this.batchRunState = null; this.batchError = ''
+      }
+    },
+    batchDiscoveryTicket(planId = null) {
+      return { ...this.stateTicket(), discovery: this.batchDiscoveryEpoch, identity: this.batchRecoveryIdentityKey, planId }
+    },
+    currentBatchDiscovery(ticket) {
+      return this.currentTicket(ticket) && ticket.discovery === this.batchDiscoveryEpoch && ticket.identity === this.batchRecoveryIdentityKey &&
+        (!ticket.planId || ticket.planId === this.batchSelectedPlanId)
+    },
+    async loadBatchPlans(page = 1) {
+      if (this.operating || this.batchRunning) return
+      this.batchDiscoveryEpoch++
+      const ticket = this.batchDiscoveryTicket()
+      this.batchPlansLoading = true; this.batchPlansError = ''; this.batchResumeReady = null
+      try {
+        const id = this.workspace.getIdentity()
+        if (String(id.workbookId) !== String(this.workbookId) || !id.branchId) throw new Error('工作簿或分支身份不可用')
+        const result = await listBatchPlans(id.workbookId, id.branchId, page, 20)
+        if (!this.currentBatchDiscovery(ticket)) return
+        if (!result || result.page !== page || !Array.isArray(result.items) || !Number.isInteger(result.total) || result.total < 0) throw new Error('计划列表响应无效')
+        this.batchPlans = result.items; this.batchPlansTotal = result.total; this.batchPlansPage = page
+      } catch (e) { if (this.currentBatchDiscovery(ticket)) this.batchPlansError = e.message }
+      finally { if (this.currentBatchDiscovery(ticket)) this.batchPlansLoading = false }
+    },
+    async inspectRecoveredBatchPlan(planId) {
+      if (this.operating || this.batchRunning || this.batchAdoptBusy) return
+      this.batchSelectedPlanId = planId; this.batchResumeReady = null
+      let ticket = this.batchDiscoveryTicket(planId)
+      this.operating = true; this.batchPlansError = ''
+      this.batchRecoveryOperation = { identity: ticket.identity, planId }
+      try {
+        const plan = await getBatchPlan(planId)
+        if (!this.currentBatchDiscovery(ticket)) return
+        const identity = this.workspace.getIdentity()
+        if (plan.planId !== planId || String(plan.workbookId) !== String(identity.workbookId) || String(plan.branchId) !== String(identity.branchId)) throw new Error('计划工作区身份不符')
+        if (this.activeRun && (this.run.kind !== 'BATCH_WRITE' || !plan.sheets.some(s => s.runId === this.run.runId))) throw new Error('另一个任务正在运行，不能接管此计划')
+        if (this.syncRequired && this.batchRunState && this.batchRunState.planId && this.batchRunState.planId !== planId) throw new Error('请先核实当前保护中的计划')
+        this.batchRecoveryBoundPlanId = planId
+        ticket = this.batchDiscoveryTicket(planId)
+        // Hand off only this plan's BATCH_WRITE poller. Its outstanding responses become stale.
+        if (this.run && this.run.kind === 'BATCH_WRITE' && plan.sheets.some(s => s.runId === this.run.runId)) {
+          clearTimeout(this.timer); clearInterval(this.heartbeatTimer); this.run = null; this.responseEpoch++
+          ticket = this.batchDiscoveryTicket(planId)
+        }
+        this.workspace.lock(true); this.syncRequired = true; this.batchError = ''
+        this.batchCancelAdopted = false
+        this.batchRunState = { ...plan, planStatus: plan.status, phase: 'failed', message: '人工核实原计划中，未领取或执行任何批次' }
+        this.$emit('batch-close-guard', this.batchCloseGuard)
+        if (['COMPLETED', 'CANCELLED', 'CANCELLING'].includes(plan.status)) {
+          if (plan.status !== 'COMPLETED') this.batchRunState.phase = 'cancelled'
+          this.operating = false
+          await this.verifyBatchRecovery()
+          return
+        }
+        const { inspectStoredBatchPlan } = require('../batch-plan-recovery')
+        const checked = await inspectStoredBatchPlan({ planId, identity, reconcile: true, isCurrent: () => this.currentBatchDiscovery(ticket) })
+        if (!this.currentBatchDiscovery(ticket)) return
+        this.batchResumeReady = checked
+        this.batchRunState = { ...checked.plan, planStatus: checked.plan.status, phase: 'failed', message: '已核实剩余批次；等待明确确认继续，不自动续派' }
+      } catch (e) { if (this.currentBatchDiscovery(ticket)) { this.batchError = e.message; this.batchPlansError = e.message } }
+      finally { if (this.currentBatchDiscovery(ticket)) { this.operating = false; this.$emit('batch-close-guard', this.batchCloseGuard) } }
+    },
+    async resumeRecoveredBatchPlan() {
+      const ready = this.batchResumeReady
+      if (!ready || this.operating || this.batchRunning || this.batchAdoptBusy || !this.enabled || !this.controlledWritesEnabled) return
+      const ticket = this.batchDiscoveryTicket(ready.plan.planId)
+      this.operating = true
+      this.batchRecoveryOperation = { identity: ticket.identity, planId: ready.plan.planId }
+      try {
+        const local = this.workspace.captureBatchRecoveryState()
+        if (!local || local.clean !== true) throw new Error('本地有未保存变化，请先保留编辑并重新打开服务器草稿，再核实此计划；不会自动保存或丢弃')
+        await this.$confirm('继续原计划剩余 ' + (ready.plan.totalBatches - ready.plan.persistedCount) + ' 批？已保存批次不会重做；将载入服务器检查点草稿，当前未保存的修改将被替换。', '确认继续剩余批次', { confirmButtonText: '继续剩余批次', cancelButtonText: '暂不继续', type: 'warning' })
+        if (!this.currentBatchDiscovery(ticket)) return
+        this.batchResumeReady = null; this.batchRunning = true; this.syncRequired = true; this.workspace.lock(true)
+        this.batchCancelAdopted = false
+        this.batchRunState = { ...ready.plan, planStatus: ready.plan.status, phase: 'resuming', message: '正在继续原计划剩余批次…' }
+        this.$emit('batch-close-guard', this.batchCloseGuard)
+        const { createBatchRecoveryCoordinator } = require('../batch-write-executor')
+        const start = report => {
+          const coordinator = createBatchRecoveryCoordinator({ planId: ready.plan.planId, identity: local.identity, verifiedKey: ready.key, workspace: this.workspace,
+            isCurrent: () => this.currentBatchDiscovery(ticket), onEvent: event => {
+              if (!this.currentBatchDiscovery(ticket)) return
+              this.applyBatchEvent(ticket, event)
+              if (report && (event.plan || event.progress || event.phase === 'failed' || event.phase === 'cancelled')) report(this.batchPersistFact(event))
+            } })
+          this.batchCoordinator = coordinator
+          this.batchRecoveryOperation.coordinator = coordinator
+          return coordinator.run()
+        }
+        const result = await this.workspace.runBatchPersistTask({ title: '正在继续原批次计划…' }, start)
+        if (!this.currentBatchDiscovery(ticket)) return
+        this.batchRunState = { ...result.plan, planStatus: result.plan.status, phase: 'completed', message: '原计划剩余批次已保存并核实' }
+        this.syncRequired = false; this.workspace.lock(false); this.$emit('busy', false)
+      } catch (e) { if (this.currentBatchDiscovery(ticket) && e !== 'cancel' && e !== 'close') this.batchError = e.message || String(e) }
+      finally { if (this.currentBatchDiscovery(ticket)) { this.batchRunning = false; this.batchCoordinator = null; this.operating = false; this.$emit('batch-close-guard', this.batchCloseGuard) } }
+    },
+    async stopRecoveredBatchPlan() {
+      const planId = this.batchSelectedPlanId
+      if (!planId || planId !== this.batchRecoveryBoundPlanId || !this.batchRunState || this.batchRunState.planId !== planId || this.operating || this.batchRunning || this.batchAdoptBusy) return
+      const ticket = this.batchDiscoveryTicket(planId)
+      this.operating = true; this.batchResumeReady = null
+      this.batchRecoveryOperation = { identity: ticket.identity, planId }
+      try {
+        await this.$confirm('停止此计划？已保存部分保留；取消收敛后将核实并载入服务器草稿，当前未保存的修改将被替换。请先保留需要的编辑。', '停止原计划', { type: 'warning' })
+        if (!this.currentBatchDiscovery(ticket)) return
+        const approval = { planId, identity: ticket.identity, fingerprint: this.workspace.captureBatchRecoveryState().fingerprint }
+        const plan = await cancelBatchPlan(planId)
+        if (!this.currentBatchDiscovery(ticket)) return
+        const identity = this.workspace.getIdentity()
+        if (!plan || plan.planId !== planId || String(plan.workbookId) !== String(identity.workbookId) || String(plan.branchId) !== String(identity.branchId)) throw new Error('取消响应计划身份不符，保持保护')
+        this.batchCancelAdopted = false; this.workspace.lock(true); this.syncRequired = true
+        this.batchRunState = { ...plan, planStatus: plan.status, phase: plan.status === 'COMPLETED' ? 'failed' : 'cancelled', message: '停止请求已提交，核实原计划保存事实' }
+        this.operating = false
+        await this.verifyBatchRecovery(approval)
+      } catch (e) { if (this.currentBatchDiscovery(ticket) && e !== 'cancel' && e !== 'close') this.batchError = e.message || String(e) }
+      finally { if (this.currentBatchDiscovery(ticket)) { this.operating = false; this.$emit('batch-close-guard', this.batchCloseGuard) } }
+    },
     beginStateChange() {
       clearTimeout(this.timer); clearInterval(this.heartbeatTimer)
       this.responseEpoch++
+      this.resetBatchDiscovery()
       this.readDisplayResults = []; this.readDisplayRunId = null; this.readDisplayLoading = false; this.readDisplayError = ''
       // C4 切片 4：会话切换/组件销毁同步中止结果制品预取（在途响应由 currentTicket 守卫丢弃）。
       this.resultPreviewEpoch++; this.resultPreviewOpen = false; this.resultPreviewLoading = false; this.resultPreviewError = ''
@@ -336,10 +523,12 @@ export default {
       this.batchEntryEpoch++; this.batchEntryOpen = false; this.batchEntryPairs = []; this.batchEntrySheetOptions = []; this.batchEntryPreview = null; this.batchEntryBuilding = false; this.batchEntryError = ''
     },
     stateTicket(runId = null) {
-      return { generation: this.generation, epoch: this.responseEpoch, workbookId: this.workbookId, runId, sequence: ++this.responseSequence }
+      return { generation: this.generation, epoch: this.responseEpoch, workbookId: this.workbookId, runId, sequence: ++this.responseSequence,
+        ...(this.batchRecoveryBoundPlanId ? { recoveryIdentity: this.batchRecoveryIdentityKey, recoveryPlanId: this.batchRecoveryBoundPlanId } : {}) }
     },
     currentTicket(ticket) {
       return ticket.generation === this.generation && ticket.epoch === this.responseEpoch && String(ticket.workbookId) === String(this.workbookId) &&
+        (!ticket.recoveryPlanId || (ticket.recoveryPlanId === this.batchRecoveryBoundPlanId && ticket.recoveryIdentity === this.batchRecoveryIdentityKey)) &&
         (!ticket.runId || (this.run && this.run.runId === ticket.runId))
     },
     acceptRun(run, ticket, allowNew = false) {
@@ -977,8 +1166,11 @@ export default {
      * C5-D3 复审 P2：核实结论同步计划相位与汇总计数——接纳且全 Sheet 收敛 → completed；未接纳/未收敛
      * → 相位保持既有终态，计数按服务端事实更新（面板不得停留在旧 failed 相位与旧计数）。
      */
-    async verifyBatchRecovery() {
+    async verifyBatchRecovery(approval = null) {
       if (this.operating || this.batchRunning) return
+      if (this.batchRecoveryBoundPlanId && !this.hasRecoveryReplaceConsent(approval) && this.workspace.captureBatchRecoveryState().clean !== true) {
+        return this.refreshRecoveredFacts()
+      }
       const state = this.batchRunState
       if (!state || !state.planId || typeof (this.workspace && this.workspace.reconcileBatchPlanFacts) !== 'function') {
         this.batchError = '批次核实入口不可用（缺少产品页核实编排能力或计划身份），保护保持'
@@ -990,7 +1182,7 @@ export default {
       if (state.phase === 'cancelled' && this.cancelConverged && this.syncRequired &&
         typeof (this.workspace && this.workspace.adoptCancelledBatchPlan) === 'function') {
         this.batchRecoveryBusy = true
-        try { await this.adoptCancelledBatchPlan() } finally { this.batchRecoveryBusy = false }
+        try { await this.adoptCancelledBatchPlan(approval) } finally { this.batchRecoveryBusy = false }
         return
       }
       const ticket = this.stateTicket()
@@ -999,7 +1191,8 @@ export default {
       this.workspace.lock(true)
       this.syncRequired = true
       try {
-        const outcome = await this.workspace.reconcileBatchPlanFacts({ planId: state.planId, sheets: (state.sheets || []).map(sheet => Object.assign({}, sheet)) })
+        const outcome = await this.workspace.reconcileBatchPlanFacts({ planId: state.planId, sheets: (state.sheets || []).map(sheet => Object.assign({}, sheet)),
+          ...(this.batchRecoveryBoundPlanId ? { canAdopt: () => this.currentTicket(ticket) && (this.workspace.captureBatchRecoveryState().clean === true || this.hasRecoveryReplaceConsent(approval)) } : {}) })
         if (!this.currentTicket(ticket)) return
         if (outcome && Array.isArray(outcome.sheets)) {
           const sheets = outcome.sheets
@@ -1049,7 +1242,7 @@ export default {
                 // 并发触发被同一闸短路，编排本体 index.vue 不变）。
                 if (final.status === 'CANCELLED' && !this.batchCancelAdopted &&
                   typeof (this.workspace && this.workspace.adoptCancelledBatchPlan) === 'function') {
-                  await this.adoptCancelledBatchPlan()
+                  await this.adoptCancelledBatchPlan(approval)
                   return
                 }
               }
@@ -1072,10 +1265,14 @@ export default {
      * 触发：watch(cancelAdoptionPending) 过渡到 true 自动一次；失败保持待办、关闭护栏继续阻塞、核实入口
      * 保留（可人工重试），watch 不重放。成功前 batchCloseGuard=true（护栏由计算属性随 syncRequired 变化）。
      */
-    async adoptCancelledBatchPlan() {
+    async adoptCancelledBatchPlan(approval = null) {
       const state = this.batchRunState
       if (!state || !state.planId || this.batchRunning || this.batchAdoptBusy || this.batchCancelAdopted) return
       if (!(state.phase === 'cancelled' && this.cancelConverged && this.syncRequired)) return
+      if (this.batchRecoveryBoundPlanId && !this.hasRecoveryReplaceConsent(approval) && this.workspace.captureBatchRecoveryState().clean !== true) {
+        this.batchError = '本地有未保存变化，请先保留编辑并重新打开服务器草稿；取消事实保留，暂不载入服务器草稿'
+        return
+      }
       if (!this.workspace || typeof this.workspace.adoptCancelledBatchPlan !== 'function') {
         this.batchError = '取消接纳编排不可用（缺少产品页采纳能力），保护保持，可通过核实入口重试'
         return
@@ -1086,7 +1283,8 @@ export default {
       this.workspace.lock(true)
       this.syncRequired = true
       try {
-        const outcome = await this.workspace.adoptCancelledBatchPlan({ planId: state.planId, sheets: (state.sheets || []).map(sheet => Object.assign({}, sheet)) })
+        const outcome = await this.workspace.adoptCancelledBatchPlan({ planId: state.planId, sheets: (state.sheets || []).map(sheet => Object.assign({}, sheet)),
+          ...(this.batchRecoveryBoundPlanId ? { canAdopt: () => this.currentTicket(ticket) && (this.workspace.captureBatchRecoveryState().clean === true || this.hasRecoveryReplaceConsent(approval)) } : {}) })
         if (!this.currentTicket(ticket)) return
         if (outcome && Array.isArray(outcome.sheets)) {
           const sheets = outcome.sheets
@@ -1107,9 +1305,7 @@ export default {
       } catch (e) {
         if (this.currentTicket(ticket)) this.batchError = '取消接纳失败：' + (e && e.message ? e.message : e) + '；保护保持，可通过核实入口重试'
       } finally {
-        this.batchAdoptBusy = false
-        if (this.currentTicket(ticket)) this.operating = false
-        this.$emit('batch-close-guard', this.batchCloseGuard)
+        if (this.currentTicket(ticket)) { this.batchAdoptBusy = false; this.operating = false; this.$emit('batch-close-guard', this.batchCloseGuard) }
       }
     },
     async loadReadDisplayResults() {

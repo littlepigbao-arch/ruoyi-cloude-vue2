@@ -267,6 +267,7 @@ import {
 } from '@univerjs/presets'
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core'
 import UniverPresetSheetsCoreZhCN from '@univerjs/preset-sheets-core/locales/zh-CN'
+import { batchRecoveryClean } from './batch-plan-recovery'
 import { UniverSheetsConditionalFormattingPreset } from '@univerjs/preset-sheets-conditional-formatting'
 import sheetsConditionalFormattingZhCN from '@univerjs/preset-sheets-conditional-formatting/locales/zh-CN'
 import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter'
@@ -405,6 +406,8 @@ export default {
       headCommitId: null,
       pendingChanges: [],
       pendingActions: [],
+      // 载入/重载服务器草稿时原样恢复的流水基线（B14：区分“服务器草稿自带”与“载入后新增本地编辑”）
+      pendingRestoredCounts: { changes: 0, actions: 0 },
       versionDialogVisible: false,
       commitHistory: [],
       commitMessage: '',
@@ -450,7 +453,8 @@ export default {
         // C5-D3：批次计划产品级执行任务（runPersistTask 双收敛既有实现）与落盘事实核实编排（人工触发，不自动循环）
         runBatchPersistTask: this.runBatchPersistTask, reconcileBatchPlanFacts: this.reconcileBatchPlanFacts,
         // C5-D3 复审三轮 P1：取消终态本地接纳编排（服务端确认取消收敛后的草稿同步/版本核对/保护释放）
-        adoptCancelledBatchPlan: this.adoptCancelledBatchPlan }
+        adoptCancelledBatchPlan: this.adoptCancelledBatchPlan,
+        getIdentity: this.workspaceIdentity, captureBatchRecoveryState: this.captureBatchRecoveryState }
     },
     /**
      * C5-D3 复审 P1：批次运行期间（batchPersistActive）把 AI 助手面板容器（ai-chat-panel 根，
@@ -506,6 +510,19 @@ export default {
       return { identity: this.workspaceIdentity(), loadedRevision: this.loadedRevision, draftVersion: this.draftVersion,
         branchVersion: this.branchVersion, fingerprint: JSON.stringify(this.getSnapshot()), activeSheetId: sheet.getSheetId(),
         writeScopes: selection && typeof selection.getA1Notation === 'function' ? [{ sheetId: sheet.getSheetId(), range: selection.getA1Notation() }] : [] }
+    },
+    captureBatchRecoveryState() {
+      // Inspection never saves a dirty draft. A user must preserve edits and reopen the server draft
+      // before confirming recovery; this path does not introduce an automatic discard action.
+      // B14 实测修正：服务器草稿自带的 executedChanges/draftActions（批次回执把每批 action/change 追加进
+      // 草稿流水，刷新后由 applyVersionStatus 原样恢复）不是“用户本地编辑”，不应把恢复续派判成脏稿。
+      // 判据（batchRecoveryClean）：内容指纹仍等于载入指纹，且两数组不超过载入时恢复的基线。
+      const snapshot = this.getSnapshot()
+      const fingerprint = snapshot ? JSON.stringify(snapshot) : ''
+      const clean = batchRecoveryClean({ historyPreview: this.historyPreview, hasSnapshot: !!snapshot,
+        loadedFingerprint: this.loadedSnapshotFingerprint, fingerprint,
+        pendingChanges: this.pendingChanges.length, pendingActions: this.pendingActions.length, restored: this.pendingRestoredCounts })
+      return { identity: this.workspaceIdentity(), fingerprint, clean }
     },
     async prepareAgentWorkspace(authorization) {
       if (!this.currentDocumentId || !this.currentBranchId || this.historyPreview || this.persistBusy) throw new Error('请先保存并打开可编辑的工作簿')
@@ -768,6 +785,7 @@ export default {
       const state = await agentWorkspace(this.currentDocumentId)
       if (!isCurrent() || !sameWorkspace(this, identity) || String(state.workbookId) !== String(identity.workbookId) || String(state.branchId) !== String(identity.branchId)) throw new Error('工作簿、分支或任务核实操作已变化，忽略旧同步响应')
       if (!state.loadedRevision || !Number.isInteger(state.draftVersion) || !state.snapshot) throw new Error('服务器同步版本信息不完整')
+      if (options.beforeApply && !options.beforeApply()) throw new Error('核实期间本地编辑或恢复身份已变化，暂不载入服务器草稿')
       if (!options.skipPreserve) this.preserveLocalDraft()
       await this.applyAgentSnapshot(state.snapshot)
       if (!isCurrent() || !sameWorkspace(this, identity)) throw new Error('工作簿或任务核实操作已变化，保持保护状态')
@@ -1362,7 +1380,7 @@ export default {
       if (!checkpoint || !Number.isInteger(checkpoint.savedDraftVersion) || typeof checkpoint.contentHash !== 'string' || !checkpoint.contentHash) {
         throw new Error('RESULT_UNKNOWN: 核实响应缺少可核对的检查点版本，保持保护并核实')
       }
-      const state = await this.reloadAgentDraft(() => sameWorkspace(this, identity), { skipPreserve: true })
+      const state = await this.reloadAgentDraft(() => sameWorkspace(this, identity), { skipPreserve: true, beforeApply: plan.canAdopt })
       if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，保持保护并核实')
       if (state.draftVersion !== checkpoint.savedDraftVersion || state.loadedRevision !== checkpoint.contentHash) {
         this.agentSyncRequired = true
@@ -1456,7 +1474,7 @@ export default {
       if (!checkpoint || !Number.isInteger(checkpoint.savedDraftVersion) || typeof checkpoint.contentHash !== 'string' || !checkpoint.contentHash) {
         throw new Error('RESULT_UNKNOWN: 核实响应缺少可核对的检查点版本，保持保护并核实')
       }
-      const state = await this.reloadAgentDraft(() => sameWorkspace(this, identity), { skipPreserve: true })
+      const state = await this.reloadAgentDraft(() => sameWorkspace(this, identity), { skipPreserve: true, beforeApply: plan.canAdopt })
       if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，保持保护并核实')
       if (state.draftVersion !== checkpoint.savedDraftVersion || state.loadedRevision !== checkpoint.contentHash) {
         this.agentSyncRequired = true
@@ -2393,6 +2411,7 @@ export default {
       this.headCommitId = null
       this.pendingChanges = []
       this.pendingActions = []
+      this.pendingRestoredCounts = { changes: 0, actions: 0 }
       this.commitHistory = []
       this.historyPreview = false
     },
@@ -2422,6 +2441,8 @@ export default {
       if (draft && draft.draftActionsJson) {
         try { this.pendingActions = JSON.parse(draft.draftActionsJson) || [] } catch (e) { /* ignore */ }
       }
+      // 记录原样恢复的流水基线；captureBatchRecoveryState 只把超出基线的追加视为“新增本地编辑”
+      this.pendingRestoredCounts = { changes: this.pendingChanges.length, actions: this.pendingActions.length }
       return draft
     },
 
