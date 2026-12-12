@@ -1,170 +1,426 @@
 <template>
-  <section v-if="enabled || recoveryAvailable || syncRequired" class="agent-task">
-    <div class="agent-controls">
-      <el-switch v-model="useAgent" active-text="计划执行" :disabled="busy || !(controlledWritesEnabled || snapshotWritesEnabled)" @change="$emit('mode', $event)" />
-      <span v-if="controlledWritesEnabled">AI 写入须明确授权目标范围；读取展示无需写入授权。可用操作以服务端能力校验为准。</span>
-      <el-checkbox v-if="controlledWritesEnabled && !busy" v-model="allowOverwrite">允许覆盖授权区域已有内容</el-checkbox>
+  <section
+    v-if="enabled || recoveryAvailable || syncRequired"
+    v-show="!embeddedMode || viewMode === 'task' || hasWorkbenchControls || hasActiveHarnessContent"
+    class="agent-task"
+    :class="{ 'agent-task--embedded': embeddedMode }"
+  >
+    <!-- 顶部控制与工具工作台胶囊栏 -->
+    <div v-if="!embeddedMode || hasWorkbenchControls" class="agent-controls">
+      <div v-if="!embeddedMode || controlledWritesEnabled" class="agent-controls__top">
+        <el-switch
+          v-if="!embeddedMode"
+          v-model="useAgent"
+          active-text="计划执行"
+          :disabled="busy || !(controlledWritesEnabled || snapshotWritesEnabled)"
+          @change="$emit('mode', $event)"
+        />
+        <span v-if="controlledWritesEnabled" class="agent-controls__hint">
+          <i class="el-icon-info"></i>
+          AI 可修改当前工作簿中的现有工作表；已有内容覆盖仍需允许。
+        </span>
+      </div>
+
+      <div class="agent-controls__bar">
+        <el-checkbox
+          v-if="controlledWritesEnabled && !busy"
+          v-model="allowOverwrite"
+          class="agent-controls__overwrite"
+        >允许覆盖授权区域已有内容</el-checkbox>
+
+        <div class="harness-tool-tabs">
+          <button
+            v-if="resultSheetWritesEnabled"
+            type="button"
+            class="harness-tool-chip"
+            :class="{ 'harness-tool-chip--active': showSheetTool }"
+            @click="toggleToolTab('sheet')"
+          >
+            <i class="el-icon-document-add"></i>
+            <span>新建 Sheet</span>
+            <i :class="showSheetTool ? 'el-icon-arrow-up' : 'el-icon-arrow-down'" class="harness-tool-chip__arrow"></i>
+          </button>
+          <button
+            v-if="enabled"
+            type="button"
+            class="harness-tool-chip"
+            :class="{ 'harness-tool-chip--active': showArtifactsTool }"
+            @click="toggleToolTab('artifacts')"
+          >
+            <i class="el-icon-tickets"></i>
+            <span>分析结果</span>
+            <i :class="showArtifactsTool ? 'el-icon-arrow-up' : 'el-icon-arrow-down'" class="harness-tool-chip__arrow"></i>
+          </button>
+          <button
+            v-if="workbookId"
+            type="button"
+            class="harness-tool-chip"
+            :class="{ 'harness-tool-chip--active': showBatchTool }"
+            @click="toggleToolTab('batch')"
+          >
+            <i class="el-icon-files"></i>
+            <span>批量写入</span>
+            <i :class="showBatchTool ? 'el-icon-arrow-up' : 'el-icon-arrow-down'" class="harness-tool-chip__arrow"></i>
+          </button>
+        </div>
+      </div>
     </div>
-    <div v-if="resultSheetWritesEnabled" class="result-sheet-authorization">
+
+    <!-- 工具抽屉 1：新建并填充结果 Sheet 授权 -->
+    <div v-if="resultSheetWritesEnabled" v-show="showSheetTool" class="result-sheet-authorization harness-drawer">
+      <div class="harness-drawer__title">新建 Sheet 写入授权</div>
       <el-checkbox v-model="resultNewSheet" :disabled="busy || operating">允许新建并填充指定 Sheet</el-checkbox>
       <template v-if="resultNewSheet">
-        <el-input v-model="resultSheetName" size="mini" placeholder="新 Sheet 名称" :disabled="busy || operating" />
-        <div class="result-sheet-dimension"><span>含表头行数</span><el-input-number v-model="resultSheetRows" size="mini" :min="1" :max="100" :disabled="busy || operating" /></div>
-        <div class="result-sheet-dimension"><span>列数</span><el-input-number v-model="resultSheetColumns" size="mini" :min="1" :max="100" :disabled="busy || operating" /></div>
-        <p>先选中当前锚点 Sheet 的完整有限范围。新表尺寸必须精确匹配结果；一次新建并填充，保留原 Sheet。</p>
+        <div class="harness-drawer__fields">
+          <el-input v-model="resultSheetName" size="mini" placeholder="新 Sheet 名称" :disabled="busy || operating" />
+          <div class="result-sheet-dimension"><span>含表头行数</span><el-input-number v-model="resultSheetRows" size="mini" :min="1" :max="100" :disabled="busy || operating" /></div>
+          <div class="result-sheet-dimension"><span>列数</span><el-input-number v-model="resultSheetColumns" size="mini" :min="1" :max="100" :disabled="busy || operating" /></div>
+        </div>
+        <p class="harness-drawer__note">先选中当前锚点 Sheet 的完整有限范围。新表尺寸必须精确匹配结果；一次新建并填充，保留原 Sheet。</p>
       </template>
     </div>
-    <div v-if="resultWritesEnabled && !useAgent" class="result-selection">
-      <el-button size="mini" :disabled="busy || operating || loadingResults" @click="loadResultArtifacts">选择分析结果</el-button>
-      <template v-if="resultPickerOpen">
-        <p>仅显示当前版本最近 30 项中可写回的只读任务结果。{{ resultNewSheet ? '新建模式需授权锚点整表，并填写精确尺寸。' : '先切换到另一个 Sheet，选中与结果同样大小的区域（含表头）。' }}</p>
-        <el-select v-model="selectedResultRef" placeholder="选择已完成任务的结果" :disabled="busy || operating || loadingResults">
-          <el-option v-for="item in resultArtifacts" :key="item.selection.resultRef" :value="item.selection.resultRef"
-            :label="item.goal + ' · ' + item.rowCount + '行 × ' + item.columnCount + '列 · ' + item.selection.resultRef.slice(0, 8)" />
-        </el-select>
-        <p v-if="selectedArtifact">列：{{ selectedArtifact.columns.join('、') }}（共 {{ selectedArtifact.rowCount }} 行，含表头）</p>
-        <p v-else-if="!loadingResults && !resultArtifacts.length">当前没有可用结果；请先完成只读分析，修改工作簿后需重新分析。</p>
-        <el-button size="mini" type="primary" :disabled="!selectedArtifact || busy || operating || loadingResults" @click="startSelectedResult">{{ resultNewSheet ? '新建 Sheet 并写入所选结果' : '将所选结果写入当前选区' }}</el-button>
-        <el-button size="mini" :disabled="!selectedArtifact || busy || operating || loadingResults || resultPreviewLoading" @click="openResultArtifactPreview">预览前 {{ resultPreviewRowLimit }} 行</el-button>
-      </template>
+
+    <!-- 工具抽屉 2：分析结果写回与只读预览（外层 v-show 折叠收纳，内层严格保留两个顺序锚点区块） -->
+    <div v-show="showArtifactsTool" class="harness-tool-group">
+      <div v-if="resultWritesEnabled && !useAgent" class="result-selection">
+        <div class="harness-section-row">
+          <span class="harness-section-label">写回结果</span>
+          <el-button size="mini" :disabled="busy || operating || loadingResults" @click="loadResultArtifacts">选择分析结果</el-button>
+        </div>
+        <template v-if="resultPickerOpen">
+          <p class="harness-drawer__note">仅显示当前版本最近 30 项中可写回的只读任务结果。{{ resultNewSheet ? '新建模式需授权锚点整表，并填写精确尺寸。' : '先切换到另一个 Sheet，选中与结果同样大小的区域（含表头）。' }}</p>
+          <el-select v-model="selectedResultRef" size="mini" class="harness-select-full" placeholder="选择已完成任务的结果" :disabled="busy || operating || loadingResults">
+            <el-option v-for="item in resultArtifacts" :key="item.selection.resultRef" :value="item.selection.resultRef"
+              :label="item.goal + ' · ' + item.rowCount + '行 × ' + item.columnCount + '列 · ' + item.selection.resultRef.slice(0, 8)" />
+          </el-select>
+          <p v-if="selectedArtifact" class="harness-meta-line">列：{{ selectedArtifact.columns.join('、') }}（共 {{ selectedArtifact.rowCount }} 行，含表头）</p>
+          <p v-else-if="!loadingResults && !resultArtifacts.length" class="harness-drawer__note">当前没有可用结果；请先完成只读分析，修改工作簿后需重新分析。</p>
+          <div class="harness-btn-row">
+            <el-button size="mini" type="primary" :disabled="!selectedArtifact || busy || operating || loadingResults" @click="startSelectedResult">{{ resultNewSheet ? '新建 Sheet 并写入所选结果' : '将所选结果写入当前选区' }}</el-button>
+            <el-button size="mini" :disabled="!selectedArtifact || busy || operating || loadingResults || resultPreviewLoading" @click="openResultArtifactPreview">预览前 {{ resultPreviewRowLimit }} 行</el-button>
+          </div>
+        </template>
+      </div>
+
+      <div v-if="enabled" class="readonly-result-preview">
+        <div class="harness-section-row">
+          <span class="harness-section-label">只读制品</span>
+          <el-button size="mini" :disabled="busy || operating || previewLoadingResults" @click="loadPreviewResultArtifacts">预览分析结果（只读）</el-button>
+        </div>
+        <template v-if="previewPickerOpen">
+          <p class="harness-drawer__note">只读预览，不代表可写回。仅显示当前版本最近 30 项已完成只读任务的结果；本页仅支持分块（chunked）存储制品。</p>
+          <el-select v-model="previewSelectedRef" size="mini" class="harness-select-full" placeholder="选择要预览的分析结果" :disabled="busy || operating || previewLoadingResults">
+            <el-option v-for="item in previewResultArtifacts" :key="item.selection.resultRef" :value="item.selection.resultRef"
+              :label="item.goal + ' · ' + item.rowCount + '行 × ' + item.columnCount + '列 · ' + item.selection.resultRef.slice(0, 8)" />
+          </el-select>
+          <p v-if="previewSelectedArtifact" class="harness-meta-line">列：{{ previewSelectedArtifact.columns.join('、') }}（共 {{ previewSelectedArtifact.rowCount }} 行，含表头）</p>
+          <p v-else-if="!previewLoadingResults && !previewResultArtifacts.length" class="harness-drawer__note">当前没有可预览结果；请先完成只读分析，修改工作簿后需重新分析。</p>
+          <el-alert v-if="previewExcludedInline > 0" :title="previewInlineNotice" type="info" :closable="false" />
+          <div class="harness-btn-row">
+            <el-button size="mini" type="primary" :disabled="!previewSelectedArtifact || previewLoadingResults || resultPreviewLoading" @click="openPreviewResultArtifact">预览前 {{ resultPreviewRowLimit }} 行</el-button>
+          </div>
+        </template>
+      </div>
     </div>
-    <div v-if="enabled" class="readonly-result-preview">
-      <el-button size="mini" :disabled="busy || operating || previewLoadingResults" @click="loadPreviewResultArtifacts">预览分析结果（只读）</el-button>
-      <template v-if="previewPickerOpen">
-        <p>只读预览，不代表可写回。仅显示当前版本最近 30 项已完成只读任务的结果；本页仅支持分块（chunked）存储制品。</p>
-        <el-select v-model="previewSelectedRef" placeholder="选择要预览的分析结果" :disabled="busy || operating || previewLoadingResults">
-          <el-option v-for="item in previewResultArtifacts" :key="item.selection.resultRef" :value="item.selection.resultRef"
-            :label="item.goal + ' · ' + item.rowCount + '行 × ' + item.columnCount + '列 · ' + item.selection.resultRef.slice(0, 8)" />
-        </el-select>
-        <p v-if="previewSelectedArtifact">列：{{ previewSelectedArtifact.columns.join('、') }}（共 {{ previewSelectedArtifact.rowCount }} 行，含表头）</p>
-        <p v-else-if="!previewLoadingResults && !previewResultArtifacts.length">当前没有可预览结果；请先完成只读分析，修改工作簿后需重新分析。</p>
-        <el-alert v-if="previewExcludedInline > 0" :title="previewInlineNotice" type="info" :closable="false" />
-        <el-button size="mini" type="primary" :disabled="!previewSelectedArtifact || previewLoadingResults || resultPreviewLoading" @click="openPreviewResultArtifact">预览前 {{ resultPreviewRowLimit }} 行</el-button>
-      </template>
-    </div>
-    <div v-if="resultPreviewOpen" class="result-artifact-preview">
-      <p v-if="resultPreviewLoading">正在按 C1 分页有界预取制品内容（一次一页，至多前 {{ resultPreviewRowLimit }} 行）…</p>
+
+    <!-- 独立制品预览卡片（打开即直接显示） -->
+    <div v-if="resultPreviewOpen" class="result-artifact-preview harness-card">
+      <div class="harness-card__header">
+        <span class="harness-card__title">制品只读预览</span>
+        <span class="harness-badge harness-badge--muted">{{ resultPreviewRef.slice(0, 8) }}</span>
+      </div>
+      <p v-if="resultPreviewLoading" class="harness-drawer__note">正在按 C1 分页有界预取制品内容（一次一页，至多前 {{ resultPreviewRowLimit }} 行）…</p>
       <el-alert v-if="resultPreviewError" :title="resultPreviewError" type="warning" :closable="false" />
       <template v-else-if="resultPreviewRows.length">
-        <p>制品 {{ resultPreviewRef.slice(0, 8) }} · 共 {{ resultPreviewMeta && resultPreviewMeta.rowCount != null ? resultPreviewMeta.rowCount : '未知' }} 行 · 已按页预取 {{ resultPreviewRows.length }} 行<span v-if="resultPreviewRows.length > resultPreviewDisplayRows.length || resultPreviewColumns.length > resultPreviewDisplayColumns.length">（仅展示前 {{ resultPreviewDisplayRows.length }} 行、{{ resultPreviewDisplayColumns.length }} 列）</span></p>
+        <p class="harness-meta-line">制品 {{ resultPreviewRef.slice(0, 8) }} · 共 {{ resultPreviewMeta && resultPreviewMeta.rowCount != null ? resultPreviewMeta.rowCount : '未知' }} 行 · 已按页预取 {{ resultPreviewRows.length }} 行<span v-if="resultPreviewRows.length > resultPreviewDisplayRows.length || resultPreviewColumns.length > resultPreviewDisplayColumns.length">（仅展示前 {{ resultPreviewDisplayRows.length }} 行、{{ resultPreviewDisplayColumns.length }} 列）</span></p>
         <div v-if="resultPreviewColumns.length" class="result-preview-grid"><table><tr><th v-for="column in resultPreviewDisplayColumns" :key="column">{{ column }}</th></tr><tr v-for="(row, rowIndex) in resultPreviewDisplayRows" :key="rowIndex"><td v-for="column in resultPreviewDisplayColumns" :key="column">{{ resultArtifactCellText(row[column]) }}</td></tr></table></div>
-        <p v-else>制品行结构无法推断列名，仅提供下载，不做表格展示。</p>
+        <p v-else class="harness-drawer__note">制品行结构无法推断列名，仅提供下载，不做表格展示。</p>
         <el-button v-if="resultPreviewHasMore" size="mini" :disabled="resultPreviewLoading" @click="loadMoreResultArtifactPreview">{{ resultPreviewMoreLabel }}</el-button>
-      <el-alert v-if="resultPreviewCapped" title="已达预览上限（累计行数上限），后续行不再加载；这是有界预取的内存保护，不代表制品内容到此为止" type="info" :closable="false" />
+        <el-alert v-if="resultPreviewCapped" title="已达预览上限（累计行数上限），后续行不再加载；这是有界预取的内存保护，不代表制品内容到此为止" type="info" :closable="false" />
       </template>
-      <p v-else-if="!resultPreviewLoading && !resultPreviewError">制品暂无数据行。</p>
+      <p v-else-if="!resultPreviewLoading && !resultPreviewError" class="harness-drawer__note">制品暂无数据行。</p>
     </div>
-    <template v-if="run && run.runId">
-      <strong>{{ run.goal }}</strong>
-      <p v-if="run.kind === 'CONTROLLED_WRITE'">普通 AI 受控写入：{{ statusLabel }}</p>
-      <p v-else>状态：{{ statusLabel }} · 计划 {{ run.planVersion || 0 }} · 模型调用 {{ run.modelCalls || 0 }} · {{ run.tokens || 0 }} tokens</p>
-      <ol v-if="run.plan">
-        <li v-for="step in run.plan.steps" :key="step.stepId">{{ label(step.status) }} {{ step.objective }}</li>
-      </ol>
-      <p v-if="run.plan && run.plan.changeReason">计划说明：{{ run.plan.changeReason }}</p>
-      <p v-if="run.message">{{ run.message }}</p>
-      <p v-if="run.plan && !run.plan.steps.some(step => ['apply_actions', 'write_result'].includes(step.tool))">只读任务，未修改工作簿内容。</p>
-      <p v-else>草稿：{{ run.persistenceStatus === 'SAVED' ? '已保存' : '尚未确认保存' }}；正式版本请在版本管理中主动提交。</p>
-      <p v-if="run.completedSteps && run.completedSteps.length">已有 {{ run.completedSteps.length }} 个步骤生效或验证通过，停止任务不会撤销已保存结果。</p>
-      <div v-if="run.status === 'COMPLETED' && run.plan && run.plan.steps.some(step => step.tool === 'read_display')" class="plan-read-results">
-        <strong>读取结果（任务读取时的数据）</strong>
-        <p v-if="readDisplayLoading">正在载入结果…</p>
-        <p v-if="readDisplayError">{{ readDisplayError }} <el-button size="mini" @click="loadReadDisplayResults">重试读取</el-button></p>
-        <div v-for="item in readDisplayResults" :key="item.stepId"><p>{{ item.objective }}</p><read-display-result :result="item.result" /></div>
-      </div>
-      <el-alert v-if="error" :title="error" type="warning" :closable="false" />
-      <div v-if="run.question || run.status === 'WAITING_USER'">
-        <p>{{ run.question }}</p>
-        <el-input v-model="answer" type="textarea" placeholder="补充字段映射或业务口径" />
-        <el-button size="mini" :disabled="!answer.trim() || operating" @click="sendAnswer">提交补充条件</el-button>
-      </div>
-      <el-button v-if="busy" size="mini" :disabled="operating" @click="stop">停止任务</el-button>
-      <el-button v-if="syncRequired || ['PAUSED', 'CANCELLING'].includes(run.status)" size="mini" :disabled="operating" @click="recover">载入服务器草稿并核实停止</el-button>
-      <el-button size="mini" type="text" @click="details = !details">{{ details ? '收起' : '查看' }}执行记录</el-button>
-      <ul v-if="details"><li v-for="event in events" :key="event.sequence">{{ event.sequence }}. {{ event.message }}</li></ul>
-    </template>
-    <el-alert v-else-if="error" :title="error" type="warning" :closable="false" />
-    <el-button v-if="syncRequired && !run" size="mini" :disabled="operating" @click="attach">重新核实工作区</el-button>
-    <div v-if="enabled && controlledWritesEnabled && workbookId" class="batch-plan-entry">
-      <el-button size="mini" :disabled="busy || operating || batchRunning" @click="openBatchProposalEntry">提案批量写入</el-button>
-      <template v-if="batchEntryOpen">
-        <p>数据来源为「预览分析结果（只读）」列表当前选中的分析结果（C1 制品值经分块接口读取全部行）；为每个"结果→目标"对指定目标 Sheet 与起始格。</p>
-        <p v-if="previewSelectedArtifact">结果：{{ previewSelectedArtifact.goal }} · {{ previewSelectedArtifact.rowCount }} 行 × {{ previewSelectedArtifact.columnCount }} 列 · 制品 {{ String(previewSelectedArtifact.selection.resultRef).slice(0, 8) }}</p>
-        <p v-else>请先在上方「预览分析结果（只读）」列表选择要提案的分析结果。</p>
-        <el-alert v-if="batchEntryError" :title="batchEntryError" type="warning" :closable="false" />
-        <ol class="batch-plan-sheets">
-          <li v-for="(pair, index) in batchEntryPairs" :key="'batch-entry-' + index">
-            目标 Sheet <el-select v-model="pair.sheetId" size="mini" :disabled="batchEntryBuilding" placeholder="选择目标 Sheet">
-              <el-option v-for="sheet in batchEntrySheetOptions" :key="sheet.sheetId" :value="sheet.sheetId" :label="sheet.name + '（' + sheet.sheetId + '）'" />
-            </el-select>
-            起始行 <el-input-number v-model="pair.startRow" size="mini" :min="0" :disabled="batchEntryBuilding" />
-            起始列 <el-input-number v-model="pair.startColumn" size="mini" :min="0" :disabled="batchEntryBuilding" />
-            <el-button v-if="batchEntryPairs.length > 1" size="mini" type="text" :disabled="batchEntryBuilding" @click="removeBatchProposalTarget(index)">移除</el-button>
-          </li>
-        </ol>
-        <el-button size="mini" :disabled="batchEntryBuilding || !batchEntrySheetOptions.length" @click="addBatchProposalTarget">添加目标</el-button>
-        <span>统一覆盖政策：</span>
-        <el-radio v-model="batchEntryOverwrite" label="empty-only" :disabled="batchEntryBuilding">empty-only（仅写入空白单元格）</el-radio>
-        <el-radio v-model="batchEntryOverwrite" label="confirmed" :disabled="batchEntryBuilding">confirmed（允许覆盖目标内已有内容）</el-radio>
-        <el-button size="mini" type="primary" :disabled="!previewSelectedArtifact || batchEntryBuilding || busy || operating || batchRunning" @click="buildBatchProposal">构建提案预览</el-button>
-        <template v-if="batchEntryPreview">
-          <p>已读取全部 {{ batchEntryPreview.rowCount }} 行组装（不做客户端截断；超限由服务端拒绝并透传消息）。</p>
+
+    <!-- 工具抽屉 3：批次写入提案与历史批次计划（紧随工具栏下方就近展开） -->
+    <div v-show="showBatchTool" class="harness-tool-group">
+      <div v-if="enabled && controlledWritesEnabled && workbookId" class="batch-plan-entry">
+        <div class="harness-section-row">
+          <span class="harness-section-label">批次写入</span>
+          <el-button size="mini" :disabled="busy || operating || batchRunning" @click="openBatchProposalEntry">提案批量写入</el-button>
+        </div>
+        <template v-if="batchEntryOpen">
+          <p class="harness-drawer__note">数据来源为「预览分析结果（只读）」列表当前选中的分析结果（C1 制品值经分块接口读取全部行）；为每个"结果→目标"对指定目标 Sheet 与起始格。</p>
+          <p v-if="previewSelectedArtifact" class="harness-meta-line">结果：{{ previewSelectedArtifact.goal }} · {{ previewSelectedArtifact.rowCount }} 行 × {{ previewSelectedArtifact.columnCount }} 列 · 制品 {{ String(previewSelectedArtifact.selection.resultRef).slice(0, 8) }}</p>
+          <p v-else class="harness-drawer__note">请先在上方「预览分析结果（只读）」列表选择要提案的分析结果。</p>
+          <el-alert v-if="batchEntryError" :title="batchEntryError" type="warning" :closable="false" />
           <ol class="batch-plan-sheets">
-            <li v-for="item in batchEntryPreview.sheets" :key="'batch-entry-pv-' + item.sheetId + ':' + item.startRow + ':' + item.startColumn">
-              Sheet（{{ item.sheetId }}）· 范围 {{ item.range }} · {{ item.rowCount }} 行 × {{ item.columnCount }} 列 = {{ item.totalCells }} 格 · 预计 {{ item.batchCount }} 批<span v-if="item.rejectRows.length"> · 第 {{ item.rejectRows.join('、') }} 行值含 &lt;/&gt;，将被网关拒绝</span>
+            <li v-for="(pair, index) in batchEntryPairs" :key="'batch-entry-' + index" class="batch-pair-item">
+              <div class="batch-pair-row">
+                <span class="batch-pair-label">目标 Sheet</span>
+                <el-select v-model="pair.sheetId" size="mini" :disabled="batchEntryBuilding" placeholder="选择目标 Sheet">
+                  <el-option v-for="sheet in batchEntrySheetOptions" :key="sheet.sheetId" :value="sheet.sheetId" :label="sheet.name + '（' + sheet.sheetId + '）'" />
+                </el-select>
+              </div>
+              <div class="batch-pair-row">
+                <span class="batch-pair-label">起始行</span>
+                <el-input-number v-model="pair.startRow" size="mini" :min="0" :disabled="batchEntryBuilding" />
+                <span class="batch-pair-label">起始列</span>
+                <el-input-number v-model="pair.startColumn" size="mini" :min="0" :disabled="batchEntryBuilding" />
+                <el-button v-if="batchEntryPairs.length > 1" size="mini" type="text" :disabled="batchEntryBuilding" @click="removeBatchProposalTarget(index)">移除</el-button>
+              </div>
             </li>
           </ol>
-          <p>共 {{ batchEntryPreview.sheets.length }} 对目标 · 合计 {{ batchEntryPreview.totalCells }} 格 · 总批数预估 {{ batchEntryPreview.totalBatches }}。预算前置提示：请求体 ≤ 4 MiB、≤ 64 批、≤ 20 万格（以服务端为准，超限将被拒绝并透传消息）。</p>
-          <el-button size="mini" type="primary" :disabled="busy || operating || batchRunning" @click="confirmBatchProposalEntry">确认并生成批量写入计划</el-button>
+          <div class="harness-btn-row">
+            <el-button size="mini" :disabled="batchEntryBuilding || !batchEntrySheetOptions.length" @click="addBatchProposalTarget">添加目标</el-button>
+          </div>
+          <div class="batch-policy-row">
+            <span>统一覆盖政策：</span>
+            <el-radio v-model="batchEntryOverwrite" label="empty-only" :disabled="batchEntryBuilding">empty-only（仅写入空白单元格）</el-radio>
+            <el-radio v-model="batchEntryOverwrite" label="confirmed" :disabled="batchEntryBuilding">confirmed（允许覆盖目标内已有内容）</el-radio>
+          </div>
+          <div class="harness-btn-row">
+            <el-button size="mini" type="primary" :disabled="!previewSelectedArtifact || batchEntryBuilding || busy || operating || batchRunning" @click="buildBatchProposal">构建提案预览</el-button>
+            <el-button size="mini" type="text" :disabled="batchEntryBuilding" @click="closeBatchProposalEntry">放弃提案</el-button>
+          </div>
+          <template v-if="batchEntryPreview">
+            <p class="harness-meta-line">已读取全部 {{ batchEntryPreview.rowCount }} 行组装（不做客户端截断；超限由服务端拒绝并透传消息）。</p>
+            <ol class="batch-plan-sheets">
+              <li v-for="item in batchEntryPreview.sheets" :key="'batch-entry-pv-' + item.sheetId + ':' + item.startRow + ':' + item.startColumn">
+                Sheet（{{ item.sheetId }}）· 范围 {{ item.range }} · {{ item.rowCount }} 行 × {{ item.columnCount }} 列 = {{ item.totalCells }} 格 · 预计 {{ item.batchCount }} 批<span v-if="item.rejectRows.length" class="plan-query-warn"> · 第 {{ item.rejectRows.join('、') }} 行值含 &lt;/&gt;，将被网关拒绝</span>
+              </li>
+            </ol>
+            <p class="harness-drawer__note">共 {{ batchEntryPreview.sheets.length }} 对目标 · 合计 {{ batchEntryPreview.totalCells }} 格 · 总批数预估 {{ batchEntryPreview.totalBatches }}。预算前置提示：请求体 ≤ 4 MiB、≤ 64 批、≤ 20 万格（以服务端为准，超限将被拒绝并透传消息）。</p>
+            <el-button size="mini" type="primary" :disabled="busy || operating || batchRunning" @click="confirmBatchProposalEntry">确认并生成批量写入计划</el-button>
+          </template>
         </template>
-        <el-button size="mini" type="text" :disabled="batchEntryBuilding" @click="closeBatchProposalEntry">放弃提案</el-button>
-      </template>
+      </div>
+
+      <div v-if="workbookId" class="batch-plan-discovery">
+        <div class="harness-section-row">
+          <span class="harness-section-label">批次恢复</span>
+          <el-button size="mini" :disabled="operating || batchRunning || batchPlansLoading" @click="loadBatchPlans(1)">查找当前分支最近批次计划</el-button>
+        </div>
+        <p v-if="batchPlansError" class="plan-query-warn">{{ batchPlansError }}</p>
+        <ol v-if="batchPlans.length" class="batch-discovery-list">
+          <li v-for="plan in batchPlans" :key="plan.planId" class="batch-discovery-item">
+            <div class="batch-discovery-item__head">
+              <strong>{{ batchPlanLifecycleLabel(plan.status) }}</strong>
+              <span>{{ plan.sheets.length }} 张表 · {{ plan.overwrite === 'confirmed' ? '允许覆盖原目标' : '仅写空白目标' }} · 已保存 {{ plan.persistedCount }}/{{ plan.totalBatches }} 批</span>
+            </div>
+            <small class="mono">计划编号：{{ plan.planId }}</small>
+            <p v-for="sheet in plan.sheets" :key="sheet.sheetIndex" class="harness-meta-line">{{ sheet.sheetId }} · {{ sheet.range }}</p>
+            <el-button size="mini" :disabled="operating || batchRunning" @click="inspectRecoveredBatchPlan(plan.planId)">人工核实此计划</el-button>
+          </li>
+        </ol>
+        <div v-if="batchPlansTotal" class="harness-btn-row">
+          <span>第 {{ batchPlansPage }} 页 · 共 {{ batchPlansTotal }} 份计划</span>
+          <el-button size="mini" :disabled="operating || batchRunning || batchPlansLoading || batchPlansPage <= 1" @click="loadBatchPlans(batchPlansPage - 1)">上一页</el-button>
+          <el-button size="mini" :disabled="operating || batchRunning || batchPlansLoading || batchPlansPage * 20 >= batchPlansTotal" @click="loadBatchPlans(batchPlansPage + 1)">下一页</el-button>
+        </div>
+        <p v-if="batchResumeReady" class="harness-note-box">原计划已核实。继续只执行未保存批次；已保存部分保留，不重新登记。当前本地编辑须先处理并重新打开服务器草稿。</p>
+        <div class="harness-btn-row">
+          <el-button v-if="batchResumeReady" size="mini" type="warning" :disabled="operating || batchRunning || !enabled || !controlledWritesEnabled" @click="resumeRecoveredBatchPlan">确认继续剩余批次</el-button>
+          <el-button v-if="batchRecoveryBoundPlanId && batchRecoveryBoundPlanId === batchSelectedPlanId && batchRunState && !batchRunning" size="mini" :disabled="operating || batchAdoptBusy" @click="stopRecoveredBatchPlan">停止此计划并核实</el-button>
+        </div>
+      </div>
     </div>
+
+    <!-- Agent Harness 运行态主卡 -->
+    <div v-if="run && run.runId" class="harness-run-card">
+      <div class="harness-run-head">
+        <div class="harness-run-head__top">
+          <span class="harness-status-badge" :class="'harness-status-badge--' + statusTone(run.status)">
+            <span v-if="activeRun && run.status !== 'WAITING_USER'" class="harness-pulse-dot" />
+            {{ statusLabel }}
+          </span>
+          <div class="harness-run-head__actions">
+            <el-button v-if="busy" size="mini" type="danger" plain :disabled="operating" @click="stop">停止任务</el-button>
+            <el-button v-if="syncRequired || ['PAUSED', 'CANCELLING'].includes(run.status)" size="mini" type="warning" plain :disabled="operating" @click="recover">载入服务器草稿并核实停止</el-button>
+          </div>
+        </div>
+        <strong class="harness-run-goal">{{ run.goal }}</strong>
+      </div>
+
+      <div class="harness-telemetry">
+        <p v-if="run.kind === 'CONTROLLED_WRITE'" class="harness-telemetry__line">普通 AI 受控写入：{{ statusLabel }}</p>
+        <template v-else>
+          <p class="harness-telemetry__line">状态：{{ statusLabel }} · 计划 {{ run.planVersion || 0 }} · 模型调用 {{ run.modelCalls || 0 }} · {{ run.tokens || 0 }} tokens</p>
+          <div v-if="planStepStats.total > 0" class="harness-progress-row">
+            <div class="harness-progress-track">
+              <div
+                class="harness-progress-fill"
+                :class="{ 'harness-progress-fill--error': run.status === 'FAILED', 'harness-progress-fill--done': run.status === 'COMPLETED' }"
+                :style="{ width: planStepStats.percent + '%' }"
+              />
+            </div>
+            <span class="harness-progress-text">{{ planStepStats.done }}/{{ planStepStats.total }} 步</span>
+          </div>
+        </template>
+      </div>
+
+      <!-- 可视化步骤时间线 -->
+      <ol v-if="run.plan" class="harness-stepper">
+        <li
+          v-for="(step, idx) in run.plan.steps"
+          :key="step.stepId"
+          class="harness-step"
+          :class="'harness-step--' + statusTone(step.status)"
+        >
+          <span class="harness-step__marker">
+            <i v-if="step.status === 'SUCCEEDED'" class="el-icon-check"></i>
+            <i v-else-if="step.status === 'RUNNING'" class="el-icon-loading"></i>
+            <i v-else-if="step.status === 'FAILED'" class="el-icon-close"></i>
+            <span v-else>{{ idx + 1 }}</span>
+          </span>
+          <div class="harness-step__body">
+            <div class="harness-step__text">{{ label(step.status) }} {{ step.objective }}</div>
+            <div class="harness-step__meta">
+              <span v-if="step.tool" class="harness-tool-pill">{{ stepToolLabel(step.tool) }}</span>
+              <span class="harness-step-state">{{ label(step.status) }}</span>
+            </div>
+          </div>
+        </li>
+      </ol>
+
+      <!-- 阶段 2B：query_rows 只读查询结果（复用后端 querySummary 字段，不展开整表） -->
+      <div v-if="queryRowsResults.length" class="plan-query-results">
+        <div class="harness-subcard-title">查询结果（只读）</div>
+        <div v-for="item in queryRowsResults" :key="'query-' + item.stepId" class="plan-query-item">
+          <p class="plan-query-head">
+            {{ item.objective }}：{{ item.pageLabel }}
+            <span v-if="!item.complete" class="plan-query-warn">· 查询未完成：{{ item.reason }}</span>
+          </p>
+          <p v-if="item.revisionShort" class="plan-query-source">来源版本 {{ item.revisionShort }}</p>
+          <div v-if="item.hits.length" class="plan-query-table-wrap">
+            <table class="plan-query-table">
+              <thead>
+                <tr><th>Sheet</th><th>地址</th><th>命中值</th><th>所需列值</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="(hit, hi) in item.hits" :key="hi">
+                  <td>{{ hit.sheetName || hit.sheetId }}</td>
+                  <td class="mono">{{ hit.address }}</td>
+                  <td>{{ hit.matchedValue }}</td>
+                  <td><span v-for="(cell, ci) in hit.values" :key="ci" class="plan-query-cell">{{ cell.label }}={{ cell.value }}</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else-if="!item.complete" class="plan-query-warn">查询未完成，未返回命中记录。</p>
+          <p v-if="item.truncated" class="harness-drawer__note">仅展示前 {{ item.hits.length }} 条命中，完整结果见任务制品。</p>
+        </div>
+      </div>
+
+      <p v-if="run.plan && run.plan.changeReason" class="harness-note-box">计划说明：{{ run.plan.changeReason }}</p>
+      <p v-if="run.message" class="harness-note-box">{{ run.message }}</p>
+
+      <!-- 持久化与安全提示底条 -->
+      <div class="harness-safety-bar">
+        <p v-if="run.plan && !run.plan.steps.some(step => ['apply_actions', 'write_result'].includes(step.tool))">
+          <i class="el-icon-view"></i> 只读任务，未修改工作簿内容。
+        </p>
+        <p v-else>
+          <i class="el-icon-document-checked"></i> 草稿：{{ run.persistenceStatus === 'SAVED' ? '已保存' : '尚未确认保存' }}；正式版本请在版本管理中主动提交。
+        </p>
+        <p v-if="run.completedSteps && run.completedSteps.length">
+          <i class="el-icon-finished"></i> 已有 {{ run.completedSteps.length }} 个步骤生效或验证通过，停止任务不会撤销已保存结果。
+        </p>
+      </div>
+
+      <!-- 读取展示结果 -->
+      <div v-if="run.status === 'COMPLETED' && run.plan && run.plan.steps.some(step => step.tool === 'read_display')" class="plan-read-results">
+        <div class="harness-subcard-title">读取结果（任务读取时的数据）</div>
+        <p v-if="readDisplayLoading" class="harness-drawer__note">正在载入结果…</p>
+        <p v-if="readDisplayError" class="plan-query-warn">{{ readDisplayError }} <el-button size="mini" @click="loadReadDisplayResults">重试读取</el-button></p>
+        <div v-for="item in readDisplayResults" :key="item.stepId" class="plan-read-item">
+          <p class="plan-read-item__title">{{ item.objective }}</p>
+          <read-display-result :result="item.result" />
+        </div>
+      </div>
+
+      <el-alert v-if="error" :title="error" type="warning" :closable="false" />
+
+      <!-- 人工介入确认卡片（HITL） -->
+      <div v-if="run.question || run.status === 'WAITING_USER'" class="harness-hitl">
+        <div class="harness-hitl__header">
+          <i class="el-icon-question"></i>
+          <span>需要补充条件后继续</span>
+        </div>
+        <p class="harness-hitl__question">{{ run.question }}</p>
+        <el-input v-model="answer" type="textarea" :rows="2" placeholder="补充字段映射或业务口径" />
+        <div class="harness-hitl__actions">
+          <el-button size="mini" type="warning" :disabled="!answer.trim() || operating" @click="sendAnswer">提交补充条件</el-button>
+        </div>
+      </div>
+
+      <!-- 可折叠执行轨迹 -->
+      <div class="harness-trace-bar">
+        <el-button size="mini" type="text" icon="el-icon-notebook-2" @click="toggleDetails">
+          {{ details ? '收起' : '查看' }}执行记录{{ events.length ? '（' + events.length + '）' : '' }}
+        </el-button>
+      </div>
+      <div v-if="details" class="harness-trace-panel">
+        <div v-if="eventsLoading" class="harness-trace-state">
+          <i class="el-icon-loading"></i> 正在加载执行记录…
+        </div>
+        <div v-else-if="eventsError" class="harness-trace-state harness-trace-state--error">
+          <span>{{ eventsError }}</span>
+          <el-button size="mini" type="text" @click="loadRunEvents">重试</el-button>
+        </div>
+        <div v-else-if="!events.length" class="harness-trace-state">
+          暂无执行记录
+        </div>
+        <ul v-else class="harness-trace-list">
+          <li v-for="event in events" :key="event.sequence">
+            <span class="harness-trace-seq">#{{ event.sequence }}</span>
+            <span class="harness-trace-msg">{{ event.message }}</span>
+          </li>
+        </ul>
+      </div>
+    </div>
+    <el-alert v-else-if="error" :title="error" type="warning" :closable="false" />
+
+    <div v-if="syncRequired && !run" class="harness-sync-bar">
+      <el-button size="mini" type="warning" :disabled="operating" @click="attach">重新核实工作区</el-button>
+    </div>
+
+    <!-- 批次写入计划确认卡（冻结提案即刻展示） -->
     <div v-if="batchProposal && !batchRunActive" class="batch-plan-confirmation">
-      <strong>批量写入计划确认（多 Sheet 一次确认整份计划）</strong>
-      <p>工作簿 {{ batchProposal.workbookId }} · 分支 {{ batchProposal.identityBranchId }} · 统一覆盖政策：{{ batchProposal.overwrite === 'confirmed' ? 'confirmed（允许覆盖目标内已有内容）' : 'empty-only（仅写入空白单元格）' }}；运行中不逐 Sheet、逐批重复确认，所有 Sheet 共用本次选定的覆盖政策。</p>
+      <div class="harness-card__header">
+        <strong>批量写入计划确认（多 Sheet 一次确认整份计划）</strong>
+      </div>
+      <p class="harness-meta-line">工作簿 {{ batchProposal.workbookId }} · 分支 {{ batchProposal.identityBranchId }} · 统一覆盖政策：{{ batchProposal.overwrite === 'confirmed' ? 'confirmed（允许覆盖目标内已有内容）' : 'empty-only（仅写入空白单元格）' }}；运行中不逐 Sheet、逐批重复确认，所有 Sheet 共用本次选定的覆盖政策。</p>
       <ol class="batch-plan-sheets">
         <li v-for="sheet in batchProposal.sheets" :key="sheet.sheetId + ':' + sheet.sheetIndex">Sheet {{ sheet.sheetIndex }}（{{ sheet.sheetId }}）· 范围 {{ sheet.range }} · {{ sheet.rowCount }} 行 × {{ sheet.columnCount }} 列 = {{ sheet.rowCount * sheet.columnCount }} 格 · 预计 {{ sheet.batchCount }} 批</li>
       </ol>
-      <p>共 {{ batchProposal.sheets.length }} 张 Sheet · 合计 {{ batchProposal.totalCells }} 格 · 总批数预算 {{ batchProposal.totalBatches }}（以服务端登记后的真实批次清单为准）。</p>
+      <p class="harness-meta-line">共 {{ batchProposal.sheets.length }} 张 Sheet · 合计 {{ batchProposal.totalCells }} 格 · 总批数预算 {{ batchProposal.totalBatches }}（以服务端登记后的真实批次清单为准）。</p>
       <el-alert title="失败可能已有部分批次保存、不会自动回滚；已保存部分可核对。新增目标、扩大范围、改值或改政策必须重新确认。" type="warning" :closable="false" />
-      <el-button size="mini" type="primary" :disabled="busy || operating || batchRunning" @click="confirmBatchPlan">确认并分批执行整份计划</el-button>
-      <el-button size="mini" :disabled="batchRunning" @click="closeBatchProposal">放弃本次确认</el-button>
+      <div class="harness-btn-row">
+        <el-button size="mini" type="primary" :disabled="busy || operating || batchRunning" @click="confirmBatchPlan">确认并分批执行整份计划</el-button>
+        <el-button size="mini" :disabled="batchRunning" @click="closeBatchProposal">放弃本次确认</el-button>
+      </div>
     </div>
-    <div v-if="workbookId" class="batch-plan-discovery">
-      <el-button size="mini" :disabled="operating || batchRunning || batchPlansLoading" @click="loadBatchPlans(1)">查找当前分支最近批次计划</el-button>
-      <p v-if="batchPlansError">{{ batchPlansError }}</p>
-      <ol v-if="batchPlans.length">
-        <li v-for="plan in batchPlans" :key="plan.planId">
-          {{ batchPlanLifecycleLabel(plan.status) }} · {{ plan.sheets.length }} 张表 · {{ plan.overwrite === 'confirmed' ? '允许覆盖原目标' : '仅写空白目标' }} · 已保存 {{ plan.persistedCount }}/{{ plan.totalBatches }} 批
-          <small>计划编号：{{ plan.planId }}</small>
-          <p v-for="sheet in plan.sheets" :key="sheet.sheetIndex">{{ sheet.sheetId }} · {{ sheet.range }}</p>
-          <el-button size="mini" :disabled="operating || batchRunning" @click="inspectRecoveredBatchPlan(plan.planId)">人工核实此计划</el-button>
-        </li>
-      </ol>
-      <template v-if="batchPlansTotal">
-        <span>第 {{ batchPlansPage }} 页 · 共 {{ batchPlansTotal }} 份计划</span>
-        <el-button size="mini" :disabled="operating || batchRunning || batchPlansLoading || batchPlansPage <= 1" @click="loadBatchPlans(batchPlansPage - 1)">上一页</el-button>
-        <el-button size="mini" :disabled="operating || batchRunning || batchPlansLoading || batchPlansPage * 20 >= batchPlansTotal" @click="loadBatchPlans(batchPlansPage + 1)">下一页</el-button>
-      </template>
-      <p v-if="batchResumeReady">原计划已核实。继续只执行未保存批次；已保存部分保留，不重新登记。当前本地编辑须先处理并重新打开服务器草稿。</p>
-      <el-button v-if="batchResumeReady" size="mini" type="warning" :disabled="operating || batchRunning || !enabled || !controlledWritesEnabled" @click="resumeRecoveredBatchPlan">确认继续剩余批次</el-button>
-      <el-button v-if="batchRecoveryBoundPlanId && batchRecoveryBoundPlanId === batchSelectedPlanId && batchRunState && !batchRunning" size="mini" :disabled="operating || batchAdoptBusy" @click="stopRecoveredBatchPlan">停止此计划并核实</el-button>
-    </div>
+
+    <!-- 批次写入执行与核实进度卡（服务端真实进度驱动） -->
     <div v-if="batchRunState" class="batch-plan-progress">
       <!-- C5-D3 复审 P1：取消文案须与服务端收敛事实一致——CANCELLED（cancelConverged）不再声称「保护保持」；
            CANCELLING / planStatus 缺失仍为「取消中（保护保持）」。
            C5-D3 复审三轮 P1：取消收敛后本地接纳完成（cancelLocallyAdopted）才显示「已取消（本地已同步）」；
            收敛但本地尚未接纳（保护保持、采纳编排未成功）显示「已取消（本地同步中）」。 -->
-      <strong>批次计划 {{ batchRunState.planId || '登记中' }} · {{ batchRunState.phase === 'completed' ? '完成' : batchRunState.phase === 'cancelled' ? (cancelLocallyAdopted ? '已取消（本地已同步）' : cancelConverged ? '已取消（本地同步中）' : '取消中（保护保持）') : batchRunState.phase === 'failed' ? '已停止（保持保护）' : '执行中' }}</strong>
-      <p>已保存批次 {{ batchRunState.persistedCount }}/{{ batchRunState.totalBatches }}（服务端真实进度，非定时增长）。</p>
+      <div class="harness-card__header">
+        <strong>批次计划 {{ batchRunState.planId || '登记中' }} · {{ batchRunState.phase === 'completed' ? '完成' : batchRunState.phase === 'cancelled' ? (cancelLocallyAdopted ? '已取消（本地已同步）' : cancelConverged ? '已取消（本地同步中）' : '取消中（保护保持）') : batchRunState.phase === 'failed' ? '已停止（保持保护）' : '执行中' }}</strong>
+      </div>
+      <p class="harness-meta-line">已保存批次 {{ batchRunState.persistedCount }}/{{ batchRunState.totalBatches }}（服务端真实进度，非定时增长）。</p>
+      <el-progress :percentage="batchProgressPercent" :stroke-width="8" :status="batchRunState.phase === 'completed' ? 'success' : (batchRunState.phase === 'failed' ? 'exception' : undefined)" />
       <ol class="batch-plan-sheets">
         <li v-for="sheet in batchRunState.sheets" :key="'run-' + sheet.sheetIndex">Sheet {{ sheet.sheetIndex }}（{{ sheet.sheetId }}）· {{ batchSheetStatusLabel(sheet.status) }} · 已保存 {{ sheet.persistedCount }}/{{ sheet.totalBatches }}<span v-if="sheet.range"> · 范围 {{ sheet.range }}</span></li>
       </ol>
-      <p v-if="batchRunState.message">{{ batchRunState.message }}</p>
+      <p v-if="batchRunState.message" class="harness-note-box">{{ batchRunState.message }}</p>
       <el-alert v-if="batchError" :title="batchError" type="error" :closable="false" />
-      <el-button v-if="batchRunning" size="mini" :disabled="!batchCoordinator" @click="cancelBatchRun">停止派发并取消计划</el-button>
-      <el-button v-if="batchRecoveryAvailable" size="mini" type="warning" :disabled="operating || batchRunning" :loading="batchRecoveryBusy" @click="verifyBatchRecovery">核实批次落盘结果（人工触发）</el-button>
+      <div class="harness-btn-row">
+        <el-button v-if="batchRunning" size="mini" type="danger" plain :disabled="!batchCoordinator" @click="cancelBatchRun">停止派发并取消计划</el-button>
+        <el-button v-if="batchRecoveryAvailable" size="mini" type="warning" :disabled="operating || batchRunning" :loading="batchRecoveryBusy" @click="verifyBatchRecovery">核实批次落盘结果（人工触发）</el-button>
+      </div>
     </div>
   </section>
 </template>
@@ -175,6 +431,7 @@ import { getArtifact, getArtifactChunks } from '@/api/ai/dataset'
 import { createOperationId } from '../change-capture'
 import ReadDisplayResult from './ReadDisplayResult.vue'
 import { classifyAiActions, submitControlledCall, createOrResolveControlledRun, resolveControlledCreation } from '../controlled-write-executor'
+import { buildQueryRowsView } from '../agent-query-view'
 const TERMINAL = ['COMPLETED', 'CANCELLED', 'FAILED']
 // C5-D2 复审 P2-05：批次计划运行的终态相位（与协调器 run() 三种收尾一一对应：completed=全部 Sheet
 // 收敛核实、cancelled=取消收敛停止、failed=停止并保持保护）。终态后 batchRunState 作为服务端事实
@@ -207,7 +464,12 @@ const RESULT_ARTIFACT_PREVIEW_DISPLAY_COLUMNS = 16
 export default {
   name: 'AgentTaskPanel',
   components: { ReadDisplayResult },
-  props: { workbookId: { type: [Number, String], default: null }, workspace: { type: Object, required: true } },
+  props: {
+    workbookId: { type: [Number, String], default: null },
+    workspace: { type: Object, required: true },
+    embeddedMode: { type: Boolean, default: false },
+    viewMode: { type: String, default: 'task' }
+  },
   data: () => ({ enabled: false, recoveryAvailable: false, snapshotWritesEnabled: false, controlledWritesEnabled: false, ordinaryWritesEnabled: false, resultWritesEnabled: false,
     readDisplayEnabled: false, readDisplayResults: [], readDisplayLoading: false, readDisplayError: '', readDisplayRunId: null,
     resultSheetWritesEnabled: false, resultNewSheet: false, resultSheetName: '', resultSheetRows: 3, resultSheetColumns: 2,
@@ -216,7 +478,7 @@ export default {
     // 与写回状态（resultArtifacts/selectedResultRef/selectedArtifact）互不赋值，预览项不产生写回授权。
     previewResultArtifacts: [], previewSelectedRef: '', previewPickerOpen: false, previewLoadingResults: false, previewListEpoch: 0, previewExcludedInline: 0, previewTotalCandidates: 0,
     resultPreviewOpen: false, resultPreviewLoading: false, resultPreviewError: '', resultPreviewRef: '', resultPreviewMeta: null, resultPreviewColumns: [], resultPreviewRows: [], resultPreviewCursor: null, resultPreviewHasMore: false, resultPreviewEpoch: 0, resultPreviewPending: [], resultPreviewCapped: false,
-    useAgent: false, allowOverwrite: false, run: null, events: [], error: '', answer: '', details: false,
+    useAgent: false, allowOverwrite: false, run: null, events: [], eventsLoading: false, eventsError: '', error: '', answer: '', details: false,
     timer: null, heartbeatTimer: null, polling: false, operating: false, responseEpoch: 0, responseSequence: 0, acceptedStateSequence: 0,
     clientId: createOperationId(), pendingRequest: null, pendingKind: null, creationUncertain: false,
     // C5-D2 批次计划：一次确认提案（冻结）与执行期事实状态。进度只由服务端事实事件驱动（persistedCount/total），
@@ -230,13 +492,28 @@ export default {
     // C5-D2 复审 P1-1 提案入口构建状态：数据来源=只读分析结果列表当前选中项（previewSelectedArtifact），
     // 目标 Sheet 清单来自工作区快照；与写回状态互不赋值，预览选中项仅作为提案数据源、不构成写回授权。
     batchEntryOpen: false, batchEntryPairs: [], batchEntryOverwrite: 'empty-only', batchEntrySheetOptions: [],
-    batchEntryBuilding: false, batchEntryPreview: null, batchEntryError: '', batchEntryEpoch: 0 }),
+    batchEntryBuilding: false, batchEntryPreview: null, batchEntryError: '', batchEntryEpoch: 0,
+    activeToolTab: '' }),
   computed: { activeRun() { return !!(this.run && this.run.runId && !TERMINAL.includes(this.run.status)) },
     batchRecoveryIdentityKey() {
       const id = this.workspace && typeof this.workspace.getIdentity === 'function' ? this.workspace.getIdentity() : { workbookId: this.workbookId }
       return JSON.stringify({ workbookId: id.workbookId, branchId: id.branchId, generation: id.generation })
     },
     busy() { return this.activeRun || this.syncRequired }, statusLabel() { return this.label(this.run.status) },
+    // 阶段 2B：只读 query_rows 步骤结果（服务端 outputs[stepId].dataSummary 为有界 querySummary）。
+    queryRowsResults() {
+      const run = this.run
+      if (!run || !run.plan || !Array.isArray(run.plan.steps)) return []
+      const outputs = run.outputs && typeof run.outputs === 'object' ? run.outputs : {}
+      return run.plan.steps
+        .filter(step => step && step.tool === 'query_rows' && step.status === 'SUCCEEDED')
+        .map(step => {
+          const output = outputs[step.stepId]
+          const view = buildQueryRowsView(output && output.dataSummary)
+          return view ? Object.assign({ stepId: step.stepId, objective: step.objective || '' }, view) : null
+        })
+        .filter(Boolean)
+    },
     selectedArtifact() { return this.resultArtifacts.find(item => item.selection.resultRef === this.selectedResultRef) },
     previewSelectedArtifact() { return this.previewResultArtifacts.find(item => item.selection.resultRef === this.previewSelectedRef) },
     previewInlineNotice() { return this.previewExcludedInline > 0 ? '另有 ' + this.previewExcludedInline + ' 个结果因 inline 存储本页不支持预览' : '' },
@@ -308,11 +585,43 @@ export default {
       const sheets = state.sheets || []
       if (sheets.some(sheet => sheet && sheet.effectId && !(sheet.totalBatches > 0 && sheet.status === 'COMPLETED' && sheet.persistedCount === sheet.totalBatches))) return true
       return sheets.length > 0 && sheets.every(sheet => sheet && sheet.totalBatches > 0 && sheet.status === 'COMPLETED' && sheet.persistedCount === sheet.totalBatches)
+    },
+    planStepStats() {
+      const steps = this.run && this.run.plan && Array.isArray(this.run.plan.steps) ? this.run.plan.steps : []
+      const total = steps.length
+      if (!total) return { total: 0, done: 0, percent: 0 }
+      const done = steps.filter(step => step && step.status === 'SUCCEEDED').length
+      return { total, done, percent: Math.round((done * 100) / total) }
+    },
+    batchProgressPercent() {
+      const state = this.batchRunState
+      if (!state || !state.totalBatches) return 0
+      return Math.min(100, Math.max(0, Math.round((Number(state.persistedCount || 0) * 100) / Number(state.totalBatches))))
+    },
+    showSheetTool() {
+      return this.activeToolTab === 'sheet'
+    },
+    showArtifactsTool() {
+      return this.activeToolTab === 'artifacts'
+    },
+    showBatchTool() {
+      return this.activeToolTab === 'batch'
+    },
+    hasWorkbenchControls() {
+      return this.enabled || this.controlledWritesEnabled || this.resultSheetWritesEnabled || !!this.workbookId
+    },
+    hasActiveHarnessContent() {
+      return !!(this.run && this.run.runId) || !!this.batchProposal || !!this.batchRunState || this.syncRequired || !!this.error || this.resultPreviewOpen || !!this.activeToolTab
     } },
   watch: {
     batchRecoveryIdentityKey() { this.resetRecoveryIdentity() },
     workbookId() { this.resultNewSheet = false; this.resultSheetName = ''; this.attach() },
     busy(value) { this.$emit('busy', value); if (value) this.workspace.lock(true) },
+    resultNewSheet(value) { if (value && this.activeToolTab !== 'sheet') this.activeToolTab = 'sheet' },
+    resultPickerOpen(value) { if (value && this.activeToolTab !== 'artifacts') this.activeToolTab = 'artifacts' },
+    previewPickerOpen(value) { if (value && this.activeToolTab !== 'artifacts') this.activeToolTab = 'artifacts' },
+    batchEntryOpen(value) { if (value && this.activeToolTab !== 'batch') this.activeToolTab = 'batch' },
+    batchResumeReady(value) { if (value && this.activeToolTab !== 'batch') this.activeToolTab = 'batch' },
     // C5-D3 复审二轮 P2：batchCloseGuard 事件化同步——deep 覆盖 applyBatchEvent 对 batchRunState 的
     // 原地改写（planId/相位/逐 Sheet 进度）；batchRunState 各赋值点另有显式发射兜底，事件驱动路径不遗漏。
     // C5-D3 复审 P1：护栏新增 batchRunning（准备期无 batchRunState）与 batchRecoveryAvailable（cancelled
@@ -343,10 +652,73 @@ export default {
       this.resultWritesEnabled = c.resultWritesEnabled === true;
       this.resultSheetWritesEnabled = c.resultSheetWritesEnabled === true;
       this.controlledActions = Array.isArray(c.controlledActions) ? c.controlledActions.filter(type => typeof type === 'string') : [];
+      this.$emit('capabilities', { enabled: this.enabled, controlledWritesEnabled: this.controlledWritesEnabled, snapshotWritesEnabled: this.snapshotWritesEnabled })
       if (this.workbookId) await this.attach() } catch (e) { this.error = '智能体服务暂不可用：' + e.message; if (this.workbookId) await this.attach() }
   },
   beforeDestroy() { this.generation++; this.beginStateChange() },
   methods: {
+    setAgentMode(next) {
+      const target = !!next
+      if (this.busy || (target && !(this.controlledWritesEnabled || this.snapshotWritesEnabled))) return
+      this.useAgent = target
+      this.$emit('mode', target)
+    },
+    toggleToolTab(tab) {
+      this.activeToolTab = this.activeToolTab === tab ? '' : tab
+    },
+    toggleDetails() {
+      this.details = !this.details
+      if (this.details && this.run && this.run.runId && !this.events.length && !this.eventsLoading) {
+        this.loadRunEvents()
+      }
+    },
+    async loadRunEvents() {
+      const id = this.run && this.run.runId
+      if (!id || this.eventsLoading) return
+      const generation = this.generation
+      this.eventsLoading = true
+      this.eventsError = ''
+      try {
+        const list = await agentRequest('/runs/' + id + '/events?after=0', null, 'get')
+        if (generation !== this.generation || !this.run || this.run.runId !== id) return
+        if (Array.isArray(list)) {
+          const seen = new Set(this.events.map(item => item && item.sequence))
+          const merged = this.events.slice()
+          for (const item of list) {
+            if (item && !seen.has(item.sequence)) {
+              seen.add(item.sequence)
+              merged.push(item)
+            }
+          }
+          merged.sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0))
+          this.events = merged.slice(-200)
+        }
+      } catch (e) {
+        if (generation === this.generation && this.run && this.run.runId === id) {
+          this.eventsError = (e && e.message) ? e.message : '执行记录加载失败'
+        }
+      } finally {
+        if (generation === this.generation && (!this.run || this.run.runId === id)) {
+          this.eventsLoading = false
+        }
+      }
+    },
+    stepToolLabel(tool) {
+      return ({
+        query_rows: '数据查询',
+        read_display: '读取展示',
+        apply_actions: '受控写入',
+        write_result: '结果写回',
+        analyze: '数据分析'
+      })[tool] || tool
+    },
+    statusTone(status) {
+      if (['COMPLETED', 'SUCCEEDED'].includes(status)) return 'success'
+      if (['FAILED', 'CANCELLED'].includes(status)) return 'danger'
+      if (['WAITING_USER', 'PAUSED', 'CANCELLING'].includes(status)) return 'waiting'
+      if (['QUEUED', 'PLANNING', 'EXECUTING', 'REPLANNING', 'VERIFYING', 'RUNNING'].includes(status)) return 'running'
+      return 'muted'
+    },
     hasRecoveryReplaceConsent(approval) {
       return !!approval && approval.planId === this.batchRecoveryBoundPlanId && approval.identity === this.batchRecoveryIdentityKey &&
         !!approval.fingerprint && this.workspace.captureBatchRecoveryState().fingerprint === approval.fingerprint
@@ -585,7 +957,7 @@ export default {
       this.beginStateChange()
       const generation = ++this.generation
       const ticket = this.stateTicket()
-      this.run = null; this.events = []; this.error = ''
+      this.run = null; this.events = []; this.eventsLoading = false; this.eventsError = ''; this.error = ''
       this.resultListEpoch++; this.resultArtifacts = []; this.selectedResultRef = ''; this.resultPickerOpen = false; this.loadingResults = false
       this.previewListEpoch++; this.previewResultArtifacts = []; this.previewSelectedRef = ''; this.previewPickerOpen = false; this.previewLoadingResults = false; this.previewExcludedInline = 0; this.previewTotalCandidates = 0
       if (!this.workbookId) return
@@ -633,12 +1005,15 @@ export default {
       let attempted = false
       try {
         const readSelection = this.workspace.captureReadSelection ? this.workspace.captureReadSelection() : null
-        const state = await this.workspace.prepare()
+        // 首次异步（prepare）前冻结工作簿级授权；不依赖选区，也不在保存/模型响应后重新扩大。
+        const workbookAuthorization = this.workspace.captureWorkbookAuthorization ? this.workspace.captureWorkbookAuthorization() : null
+        const state = await this.workspace.prepare(workbookAuthorization)
         if (!this.currentTicket(ticket)) throw new Error('工作区已切换')
         this.pendingRequest = { requestId: createOperationId(), goal, conversationId, workbookId: this.workbookId,
           branchId: state.branchId, expectedRevision: state.revision, allowOverwrite: this.allowOverwrite,
           writeScopes: state.writeScopes, activeSheetId: state.activeSheetId, loadedRevision: state.loadedRevision,
           expectedDraftVersion: state.draftVersion, expectedBranchVersion: state.branchVersion }
+        if (state.scopeMode) this.pendingRequest.scopeMode = state.scopeMode
         if (readSelection) this.pendingRequest.readSelection = readSelection
         if (this.resultNewSheet) this.pendingRequest.resultSheetAuthorization = this.captureResultSheetAuthorization(state.activeSheetId)
         this.rememberCreation('PLAN_AGENT'); attempted = true
@@ -659,6 +1034,10 @@ export default {
       const authorization = { workspace: this.workspace.captureAuthorization(), allowOverwrite: this.allowOverwrite }
       if (this.resultNewSheet) authorization.resultSheetAuthorization = this.captureResultSheetAuthorization(authorization.workspace.activeSheetId)
       return authorization
+    },
+    /** 普通 AI 聊天发送前冻结的工作簿级授权（区别于 B9 结果写回的选区授权）。 */
+    captureWorkbookWriteAuthorization() {
+      return { workspace: this.workspace.captureWorkbookAuthorization(), allowOverwrite: this.allowOverwrite }
     },
     captureResultSheetAuthorization(anchorSheetId) {
       if (!this.resultSheetWritesEnabled || !this.resultSheetName.trim() || !Number.isInteger(this.resultSheetRows) || !Number.isInteger(this.resultSheetColumns) || this.resultSheetRows * this.resultSheetColumns > 1000) throw new Error('请明确新 Sheet 名称及有限结果尺寸')
@@ -849,6 +1228,7 @@ export default {
         this.pendingRequest = { entryPoint: 'ordinary-ai', requestId, goal, workbookId: this.workbookId, branchId: state.branchId,
           loadedRevision: state.loadedRevision, expectedDraftVersion: state.draftVersion, expectedBranchVersion: state.branchVersion,
           activeSheetId: state.activeSheetId, writeScopes: state.writeScopes, overwrite: authorization.allowOverwrite ? 'confirmed' : 'empty-only' }
+        if (state.scopeMode) this.pendingRequest.scopeMode = state.scopeMode
         if (resultArtifact) {
           if (!Array.isArray(state.writeScopes) || state.writeScopes.length !== 1) throw new Error('结果写回需要一个明确目标选区')
           this.pendingRequest.resultArtifact = resultArtifact
@@ -1424,17 +1804,762 @@ export default {
 }
 </script>
 
-<style scoped>
-.agent-task { padding: 12px; margin: 8px 0; border: 1px solid #c7d9ef; border-radius: 6px; font-size: 12px; line-height: 1.7; background: #f6f9fe; }
-.agent-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
-.agent-task ol, .agent-task ul { padding-left: 20px; }
-.result-sheet-dimension { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
-.result-sheet-dimension > span { width: 72px; }
-.result-artifact-preview { margin-top: 8px; min-width: 0; }
-.result-artifact-preview p { margin: 4px 0; }
-.result-preview-grid { max-width: 100%; overflow: auto; }
-.result-preview-grid table { border-collapse: collapse; }
-.result-preview-grid th, .result-preview-grid td { border: 1px solid #dce4ee; padding: 3px 6px; white-space: pre-wrap; min-width: 32px; }
-.batch-plan-confirmation, .batch-plan-progress { margin-top: 8px; padding: 8px; border: 1px solid #e3d9b8; border-radius: 6px; background: #fffdf4; }
-.batch-plan-sheets { padding-left: 20px; margin: 6px 0; }
+<style lang="scss" scoped>
+.agent-task {
+  padding: 12px;
+  margin: 0 0 12px;
+  border: 1px solid #dbe4f3;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+.agent-task--embedded {
+  border-color: #e0e7ff;
+  background: #ffffff;
+}
+
+.agent-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.agent-controls__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-controls__hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #6b7280;
+
+  i {
+    color: #4f46e5;
+  }
+}
+
+.agent-controls__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agent-controls__overwrite {
+  margin-right: 0;
+}
+
+.harness-tool-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.harness-tool-chip {
+  appearance: none;
+  outline: none;
+  border: 1px solid #e5e7eb;
+  background: #f8fafc;
+  color: #4b5563;
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: all 0.15s ease;
+
+  &:hover {
+    border-color: #c7d2fe;
+    color: #4338ca;
+    background: #eef2ff;
+  }
+
+  &:focus-visible {
+    box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.22);
+    border-color: #6366f1;
+  }
+
+  &--active {
+    border-color: #4f46e5;
+    background: #4f46e5;
+    color: #ffffff;
+  }
+
+  &__arrow {
+    font-size: 10px;
+    opacity: 0.85;
+  }
+}
+
+.harness-drawer,
+.harness-tool-group,
+.harness-card {
+  margin-bottom: 10px;
+  padding: 10px;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.harness-tool-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.harness-drawer__title,
+.harness-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-weight: 600;
+  color: #111827;
+}
+
+.harness-drawer__fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.harness-drawer__note,
+.harness-meta-line {
+  margin: 4px 0;
+  color: #6b7280;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.harness-meta-line {
+  color: #374151;
+}
+
+.harness-section-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.harness-section-label {
+  font-weight: 600;
+  color: #374151;
+  font-size: 12px;
+}
+
+.harness-select-full {
+  width: 100%;
+  margin: 6px 0;
+}
+
+.harness-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+
+  ::v-deep .el-button + .el-button {
+    margin-left: 0;
+  }
+}
+
+.result-selection,
+.readonly-result-preview,
+.batch-plan-entry,
+.batch-plan-discovery {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+}
+
+.result-sheet-dimension {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.result-sheet-dimension > span {
+  width: 72px;
+  color: #4b5563;
+}
+
+.result-artifact-preview {
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.result-preview-grid {
+  max-width: 100%;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: #ffffff;
+}
+
+.result-preview-grid table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.result-preview-grid th,
+.result-preview-grid td {
+  border-bottom: 1px solid #f1f5f9;
+  border-right: 1px solid #f1f5f9;
+  padding: 4px 7px;
+  font-size: 11px;
+  white-space: pre-wrap;
+  min-width: 36px;
+  text-align: left;
+}
+
+.result-preview-grid th {
+  background: #f8fafc;
+  color: #4b5563;
+  font-weight: 600;
+}
+
+.harness-run-card {
+  padding: 12px;
+  border: 1px solid #e0e7ff;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: 0 2px 6px rgba(79, 70, 229, 0.06);
+  margin-bottom: 10px;
+}
+
+.harness-run-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.harness-run-head__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.harness-run-head__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+
+  ::v-deep .el-button + .el-button {
+    margin-left: 0;
+  }
+}
+
+.harness-run-goal {
+  display: block;
+  width: 100%;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #111827;
+  word-break: break-word;
+}
+
+.harness-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  flex-shrink: 0;
+
+  &--running {
+    background: #eef2ff;
+    color: #4338ca;
+  }
+
+  &--waiting {
+    background: #fef3c7;
+    color: #b45309;
+  }
+
+  &--success {
+    background: #dcfce7;
+    color: #15803d;
+  }
+
+  &--danger {
+    background: #fee2e2;
+    color: #b91c1c;
+  }
+
+  &--muted {
+    background: #f3f4f6;
+    color: #4b5563;
+  }
+}
+
+.harness-pulse-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: harness-pulse 1.4s infinite ease-in-out;
+}
+
+@keyframes harness-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.harness-telemetry {
+  margin: 8px 0 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: #f8fafc;
+  border: 1px solid #f1f5f9;
+}
+
+.harness-telemetry__line {
+  margin: 0;
+  font-size: 11.5px;
+  color: #4b5563;
+}
+
+.harness-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.harness-progress-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: #e5e7eb;
+  overflow: hidden;
+}
+
+.harness-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #4f46e5;
+  transition: width 0.2s ease;
+
+  &--done {
+    background: #10b981;
+  }
+
+  &--error {
+    background: #ef4444;
+  }
+}
+
+.harness-progress-text {
+  font-size: 11px;
+  font-weight: 600;
+  color: #4b5563;
+  white-space: nowrap;
+}
+
+.harness-stepper {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.harness-step {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid #e5e7eb;
+  background: #f9fafb;
+
+  &--running {
+    border-color: #c7d2fe;
+    background: #eef2ff;
+  }
+
+  &--success {
+    border-color: #bbf7d0;
+    background: #f0fdf4;
+  }
+
+  &--danger {
+    border-color: #fecaca;
+    background: #fef2f2;
+  }
+
+  &--waiting {
+    border-color: #fde68a;
+    background: #fffbeb;
+  }
+}
+
+.harness-step__marker {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #e5e7eb;
+  color: #374151;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.harness-step--running .harness-step__marker {
+  background: #4f46e5;
+  color: #ffffff;
+}
+
+.harness-step--success .harness-step__marker {
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.harness-step--danger .harness-step__marker {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.harness-step--waiting .harness-step__marker {
+  background: #d97706;
+  color: #ffffff;
+}
+
+.harness-step__body {
+  flex: 1;
+  min-width: 0;
+}
+
+.harness-step__text {
+  color: #1f2937;
+  font-weight: 500;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.harness-step__meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.harness-tool-pill {
+  padding: 0 6px;
+  border-radius: 4px;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  color: #4b5563;
+  font-size: 10.5px;
+}
+
+.harness-step-state {
+  font-size: 11px;
+  color: #6b7280;
+}
+
+.harness-subcard-title {
+  font-weight: 600;
+  color: #111827;
+  margin-bottom: 4px;
+}
+
+.harness-note-box {
+  margin: 6px 0;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: #f8fafc;
+  color: #374151;
+  border-left: 3px solid #cbd5e1;
+}
+
+.harness-safety-bar {
+  margin: 8px 0;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: #f8fafc;
+  border: 1px solid #e5e7eb;
+  color: #4b5563;
+  font-size: 11.5px;
+
+  p {
+    margin: 2px 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 5px;
+  }
+
+  i {
+    margin-top: 3px;
+    color: #4f46e5;
+  }
+}
+
+.harness-hitl {
+  margin: 10px 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+
+  &__header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    color: #92400e;
+    margin-bottom: 4px;
+  }
+
+  &__question {
+    margin: 4px 0 8px;
+    color: #78350f;
+  }
+
+  &__actions {
+    margin-top: 8px;
+    display: flex;
+    justify-content: flex-end;
+  }
+}
+
+.harness-trace-bar {
+  margin-top: 4px;
+}
+
+.harness-trace-panel {
+  margin-top: 4px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  overflow: hidden;
+}
+
+.harness-trace-state {
+  padding: 10px 12px;
+  font-size: 11.5px;
+  color: #64748b;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+
+  &--error {
+    color: #b45309;
+    background: #fffbeb;
+    justify-content: space-between;
+  }
+}
+
+.harness-trace-list {
+  list-style: none;
+  padding: 8px 10px;
+  margin: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  color: #334155;
+  font-family: Consolas, Monaco, monospace;
+  font-size: 11px;
+  line-height: 1.55;
+
+  li {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 3px 0;
+    border-bottom: 1px dashed #e2e8f0;
+
+    &:last-child {
+      border-bottom: none;
+    }
+  }
+}
+
+.harness-trace-seq {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #e0e7ff;
+  color: #4338ca;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.harness-trace-msg {
+  word-break: break-word;
+}
+
+.harness-sync-bar {
+  margin: 6px 0;
+}
+
+.batch-plan-confirmation,
+.batch-plan-progress {
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid #f3d9a4;
+  border-radius: 9px;
+  background: #fffdf6;
+}
+
+.batch-plan-sheets {
+  padding-left: 18px;
+  margin: 6px 0;
+}
+
+.batch-pair-item {
+  margin-bottom: 6px;
+}
+
+.batch-pair-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.batch-pair-label {
+  color: #4b5563;
+  font-size: 11px;
+}
+
+.batch-policy-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.batch-discovery-list {
+  padding-left: 16px;
+  margin: 8px 0;
+}
+
+.batch-discovery-item {
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed #e5e7eb;
+
+  &__head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+}
+
+.plan-query-results,
+.plan-read-results {
+  margin-top: 8px;
+  padding: 9px;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.plan-read-item {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed #e5e7eb;
+
+  &__title {
+    margin: 0 0 4px;
+    font-weight: 500;
+    color: #1f2937;
+  }
+}
+
+.plan-query-item {
+  margin-top: 6px;
+}
+
+.plan-query-head {
+  margin: 3px 0;
+  color: #1f2937;
+}
+
+.plan-query-source {
+  color: #6b7280;
+  font-size: 11px;
+  word-break: break-all;
+  margin: 2px 0 4px;
+}
+
+.plan-query-warn {
+  color: #d97706;
+}
+
+.plan-query-table-wrap {
+  max-width: 100%;
+  max-height: 200px;
+  overflow: auto;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: #ffffff;
+}
+
+.plan-query-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.plan-query-table th,
+.plan-query-table td {
+  border-bottom: 1px solid #f1f5f9;
+  border-right: 1px solid #f1f5f9;
+  padding: 3px 6px;
+  font-size: 11px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.plan-query-table th {
+  background: #f8fafc;
+  color: #6b7280;
+  font-weight: 600;
+}
+
+.plan-query-cell {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #f3f4f6;
+}
+
+.mono {
+  font-family: Consolas, Monaco, monospace;
+}
 </style>

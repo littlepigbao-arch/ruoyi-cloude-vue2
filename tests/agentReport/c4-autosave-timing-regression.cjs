@@ -58,6 +58,8 @@ function page(sandboxEnv){
  p.currentDocumentId=1;p.currentBranchId=2;
  p.pendingChanges=[{type:'cell-edit'}];
  p.largeDataMode=true;
+ // 2026-12-11 自动保存默认改为关闭：本 spec 验证的是“开启后”的既有自动保存时序，页面夹具显式开启。
+ p.autoSaveEnabled=true;
  const calls=[];
  p.performAutosaveWorkingState=strict=>{calls.push(strict);return Promise.resolve({code:200,data:{}})};
  return{p,timers,cleared,calls};

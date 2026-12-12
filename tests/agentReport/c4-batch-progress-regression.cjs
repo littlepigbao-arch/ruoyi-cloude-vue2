@@ -66,6 +66,8 @@ function page() {
   const c = load(path.join(dir, 'index.vue')).default
   const p = c.data()
   for (const [k, v] of Object.entries(c.methods)) p[k] = v.bind(p)
+  // 2026-12-11 自动保存默认改为关闭：本 spec 以既有“开启态”页面为基线，显式开启以保留原前提。
+  p.autoSaveEnabled = true
   p.errors = []
   p.$modal = { msgError: e => p.errors.push(String(e)), msgWarning() {}, msgSuccess() {} }
   // 进度层先显示的 UI 帧等待桩（b10-import-ui 同款）；批次轮询等待由各测试重编程。

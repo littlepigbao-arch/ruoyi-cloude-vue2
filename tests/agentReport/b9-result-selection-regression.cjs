@@ -1,6 +1,8 @@
 const fs=require('fs'),path=require('path'),vm=require('vm'),assert=require('assert')
 const root=path.resolve(__dirname,'../..'),babel=require(path.join(root,'node_modules/@babel/core')),plugin=require(path.join(root,'node_modules/@babel/plugin-transform-modules-commonjs'))
 let api={},passed=0
+// 阶段 2B：AgentTaskPanel 新增 ../agent-query-view 依赖（纯展示工具），按真实模块加载。
+const queryView=(()=>{const src=fs.readFileSync(path.join(root,'src/views/application/agentReport/agent-query-view.js'),'utf8');const code=babel.transformSync(src,{configFile:false,babelrc:false,plugins:[plugin]}).code;const m={exports:{}};vm.runInNewContext(code,{module:m,exports:m.exports,console,require(){}});return m.exports})()
 const file=path.join(root,'src/views/application/agentReport/components/AgentTaskPanel.vue'),moduleObject={exports:{}}
 vm.runInNewContext(babel.transformSync(fs.readFileSync(file,'utf8').match(/<script>([\s\S]*?)<\/script>/)[1],{configFile:false,babelrc:false,plugins:[plugin]}).code,{module:moduleObject,exports:moduleObject.exports,console,setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){},sessionStorage:{setItem(){},removeItem(){}},require(name){
   if(name==='@/api/ai/agent')return new Proxy({},{get:(_,key)=>api[key]})
@@ -8,6 +10,7 @@ vm.runInNewContext(babel.transformSync(fs.readFileSync(file,'utf8').match(/<scri
   if(name==='../controlled-write-executor')return{classifyAiActions:()=> 'controlled-values',createOrResolveControlledRun:async(kind,request,send)=>send('/controlled-writes',request)}
   if(name==='./ReadDisplayResult.vue')return{}
   if(name==='@/api/ai/dataset')return{}
+  if(name==='../agent-query-view')return queryView
   throw Error(name)
 }})
 const component=moduleObject.exports.default,selection={sourceRunId:'read-run',resultRef:'artifact',sourceRevision:'rev',dataDigest:'data',lineageDigest:'lineage'}
