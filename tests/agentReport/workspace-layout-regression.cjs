@@ -40,7 +40,7 @@ function showDirective(node) {
 
 const task = new Vue({
   ...loadComponent('AgentTaskPanel.vue'),
-  propsData: { embeddedMode: true, viewMode: 'chat', workbookId: '9', workspace: {} }
+  propsData: { embeddedMode: true, viewMode: 'chat', workbookId: '9', workspace: { lock() {} } }
 })
 Object.assign(task, { enabled: true, resultWritesEnabled: true, controlledWritesEnabled: true })
 let tree = task._render()
@@ -59,6 +59,24 @@ assert.strictEqual(task.useAgent, false)
 task.setAgentMode(true)
 assert.strictEqual(task.useAgent, false)
 console.log('PASS chat workbench visibility, result write-back guard and capability-aware mode switch')
+
+task.run = { runId: 'planned', kind: 'PLAN_AGENT', status: 'CANCELLED' }
+assert.strictEqual(findClass(task._render(), 'harness-run-card'), undefined)
+task.syncRequired = true
+assert.ok(findClass(task._render(), 'harness-run-card'))
+task.syncRequired = false
+task.run = { runId: 'single-turn', kind: 'CONTROLLED_WRITE', status: 'COMPLETED' }
+assert.ok(findClass(task._render(), 'harness-run-card'))
+task.run = { runId: 'planned', kind: 'PLAN_AGENT', status: 'CANCELLED' }
+const taskMode = new Vue({
+  ...loadComponent('AgentTaskPanel.vue'),
+  propsData: { embeddedMode: true, viewMode: 'task', workbookId: '9', workspace: {} }
+})
+Object.assign(taskMode, { enabled: true, controlledWritesEnabled: true, run: task.run })
+assert.ok(findClass(taskMode._render(), 'harness-run-card'))
+assert.ok(findClass(taskMode._render(), 'batch-plan-entry'))
+assert.strictEqual(findClass(task._render(), 'batch-plan-entry'), undefined)
+console.log('PASS planned task history stays in task mode and unresolved write protection stays visible')
 
 const chat = new Vue({ ...loadComponent('AiChatPanel.vue'), propsData: { agentWorkspace: {} } })
 const modeCalls = []
@@ -99,3 +117,19 @@ documents.$on('select', () => { selected++ })
 row.data.on.click({ stopPropagation() {} })
 assert.strictEqual(selected, 1)
 console.log('PASS document opens as a native button and recognizes equivalent ID types')
+
+;(async () => {
+  task.workspace.prepare = () => { throw new Error('unexpected creation preflight') }
+  task.controlledWritesEnabled = true
+  await assert.rejects(task.start('新任务'), /请切换到任务模式后提交任务/)
+  await task.openBatchProposalEntry()
+  assert.strictEqual(task.batchEntryOpen, false)
+  task.batchProposal = { sheets: [] }
+  await task.confirmBatchPlan()
+  assert.strictEqual(task.batchRunning, false)
+  assert.strictEqual(task.syncRequired, false)
+  console.log('PASS chat mode rejects planned task and new batch submission before preflight')
+})().catch(error => {
+  console.error(error)
+  process.exitCode = 1
+})

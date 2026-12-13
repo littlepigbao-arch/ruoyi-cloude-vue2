@@ -1,7 +1,7 @@
 <template>
   <section
     v-if="enabled || recoveryAvailable || syncRequired"
-    v-show="!embeddedMode || viewMode === 'task' || hasWorkbenchControls || hasActiveHarnessContent"
+    v-show="taskMode || hasWorkbenchControls || hasActiveHarnessContent"
     class="agent-task"
     :class="{ 'agent-task--embedded': embeddedMode }"
   >
@@ -17,7 +17,7 @@
         />
         <span v-if="controlledWritesEnabled" class="agent-controls__hint">
           <i class="el-icon-info"></i>
-          AI 可修改当前工作簿中的现有工作表；已有内容覆盖仍需允许。
+          {{ askBeforeOverwrite ? '分组汇总覆盖已有内容前会单独询问，其他写入按勾选的权限执行。' : 'AI 可修改当前工作簿中的现有工作表；已有内容覆盖仍需允许。' }}
         </span>
       </div>
 
@@ -52,7 +52,7 @@
             <i :class="showArtifactsTool ? 'el-icon-arrow-up' : 'el-icon-arrow-down'" class="harness-tool-chip__arrow"></i>
           </button>
           <button
-            v-if="workbookId"
+            v-if="workbookId && (taskMode || batchCloseGuard)"
             type="button"
             class="harness-tool-chip"
             :class="{ 'harness-tool-chip--active': showBatchTool }"
@@ -143,7 +143,7 @@
 
     <!-- 工具抽屉 3：批次写入提案与历史批次计划（紧随工具栏下方就近展开） -->
     <div v-show="showBatchTool" class="harness-tool-group">
-      <div v-if="enabled && controlledWritesEnabled && workbookId" class="batch-plan-entry">
+      <div v-if="taskMode && enabled && controlledWritesEnabled && workbookId" class="batch-plan-entry">
         <div class="harness-section-row">
           <span class="harness-section-label">批次写入</span>
           <el-button size="mini" :disabled="busy || operating || batchRunning" @click="openBatchProposalEntry">提案批量写入</el-button>
@@ -226,14 +226,14 @@
     </div>
 
     <!-- Agent Harness 运行态主卡 -->
-    <div v-if="run && run.runId" class="harness-run-card">
+    <div v-if="showRunCard" class="harness-run-card">
       <div class="harness-run-head">
         <div class="harness-run-head__top">
           <span class="harness-status-badge" :class="'harness-status-badge--' + statusTone(run.status)">
-            <span v-if="activeRun && run.status !== 'WAITING_USER'" class="harness-pulse-dot" />
+            <span v-if="activeRun && run.status !== 'WAITING_USER' && !overwriteRequest" class="harness-pulse-dot" />
             {{ statusLabel }}
           </span>
-          <div class="harness-run-head__actions">
+          <div v-if="!overwriteRequest" class="harness-run-head__actions">
             <el-button v-if="busy" size="mini" type="danger" plain :disabled="operating" @click="stop">停止任务</el-button>
             <el-button v-if="syncRequired || ['PAUSED', 'CANCELLING'].includes(run.status)" size="mini" type="warning" plain :disabled="operating" @click="recover">载入服务器草稿并核实停止</el-button>
           </div>
@@ -261,7 +261,7 @@
       <!-- 可视化步骤时间线 -->
       <ol v-if="run.plan" class="harness-stepper">
         <li
-          v-for="(step, idx) in run.plan.steps"
+          v-for="(step, idx) in displaySteps"
           :key="step.stepId"
           class="harness-step"
           :class="'harness-step--' + statusTone(step.status)"
@@ -312,7 +312,7 @@
       </div>
 
       <p v-if="run.plan && run.plan.changeReason" class="harness-note-box">计划说明：{{ run.plan.changeReason }}</p>
-      <p v-if="run.message" class="harness-note-box">{{ run.message }}</p>
+      <p v-if="run.message && !overwriteRequest" class="harness-note-box">{{ run.message }}</p>
 
       <!-- 持久化与安全提示底条 -->
       <div class="harness-safety-bar">
@@ -323,7 +323,7 @@
           <i class="el-icon-document-checked"></i> 草稿：{{ run.persistenceStatus === 'SAVED' ? '已保存' : '尚未确认保存' }}；正式版本请在版本管理中主动提交。
         </p>
         <p v-if="run.completedSteps && run.completedSteps.length">
-          <i class="el-icon-finished"></i> 已有 {{ run.completedSteps.length }} 个步骤生效或验证通过，停止任务不会撤销已保存结果。
+          <i class="el-icon-finished"></i> 已有 {{ run.completedSteps.length }} 个步骤生效或验证通过。<span v-if="activeRun">停止任务不会撤销已保存结果。</span>
         </p>
       </div>
 
@@ -338,10 +338,27 @@
         </div>
       </div>
 
+      <p v-if="activeRun && (pollDelayed || heartbeatDelayed)" class="harness-note-box">
+        {{ pollDelayed ? '正在等待服务器返回任务进度，请勿重复提交。' : '任务续租响应较慢，正在重试。' }}
+      </p>
       <el-alert v-if="error" :title="error" type="warning" :closable="false" />
 
       <!-- 人工介入确认卡片（HITL） -->
-      <div v-if="run.question || run.status === 'WAITING_USER'" class="harness-hitl">
+      <div v-if="overwriteRequest" class="harness-hitl" role="group" aria-label="确认覆盖">
+        <div class="harness-hitl__header">
+          <i class="el-icon-warning-outline"></i>
+          <span>是否覆盖已有内容？</span>
+        </div>
+        <p class="harness-hitl__question">
+          <strong>{{ overwriteRequest.sheetName }}!{{ overwriteRequest.range }}</strong>
+          中有 {{ overwriteRequest.occupiedCount }} 个单元格已有内容。同意后将写入该区域并继续本次任务。
+        </p>
+        <div class="harness-hitl__actions">
+          <el-button size="mini" :disabled="operating" @click="stop">取消并停止</el-button>
+          <el-button size="mini" type="warning" :disabled="operating" @click="confirmOverwrite">同意并覆盖</el-button>
+        </div>
+      </div>
+      <div v-else-if="activeRun && (run.question || run.status === 'WAITING_USER')" class="harness-hitl">
         <div class="harness-hitl__header">
           <i class="el-icon-question"></i>
           <span>需要补充条件后继续</span>
@@ -378,14 +395,14 @@
         </ul>
       </div>
     </div>
-    <el-alert v-else-if="error" :title="error" type="warning" :closable="false" />
+    <el-alert v-else-if="error && !(run && run.runId)" :title="error" type="warning" :closable="false" />
 
     <div v-if="syncRequired && !run" class="harness-sync-bar">
       <el-button size="mini" type="warning" :disabled="operating" @click="attach">重新核实工作区</el-button>
     </div>
 
     <!-- 批次写入计划确认卡（冻结提案即刻展示） -->
-    <div v-if="batchProposal && !batchRunActive" class="batch-plan-confirmation">
+    <div v-if="taskMode && batchProposal && !batchRunActive" class="batch-plan-confirmation">
       <div class="harness-card__header">
         <strong>批量写入计划确认（多 Sheet 一次确认整份计划）</strong>
       </div>
@@ -433,6 +450,9 @@ import ReadDisplayResult from './ReadDisplayResult.vue'
 import { classifyAiActions, submitControlledCall, createOrResolveControlledRun, resolveControlledCreation } from '../controlled-write-executor'
 import { buildQueryRowsView } from '../agent-query-view'
 const TERMINAL = ['COMPLETED', 'CANCELLED', 'FAILED']
+function isNetworkDelay(error) {
+  return error && !error.response && !error.run && ['ECONNABORTED', 'ETIMEDOUT', 'ERR_NETWORK'].includes(error.code)
+}
 // C5-D2 复审 P2-05：批次计划运行的终态相位（与协调器 run() 三种收尾一一对应：completed=全部 Sheet
 // 收敛核实、cancelled=取消收敛停止、failed=停止并保持保护）。终态后 batchRunState 作为服务端事实
 // 继续展示，但不再阻塞下一份提案的确认区（同一工作区连续两份计划可进入确认）；其余相位
@@ -480,6 +500,7 @@ export default {
     resultPreviewOpen: false, resultPreviewLoading: false, resultPreviewError: '', resultPreviewRef: '', resultPreviewMeta: null, resultPreviewColumns: [], resultPreviewRows: [], resultPreviewCursor: null, resultPreviewHasMore: false, resultPreviewEpoch: 0, resultPreviewPending: [], resultPreviewCapped: false,
     useAgent: false, allowOverwrite: false, run: null, events: [], eventsLoading: false, eventsError: '', error: '', answer: '', details: false,
     timer: null, heartbeatTimer: null, polling: false, operating: false, responseEpoch: 0, responseSequence: 0, acceptedStateSequence: 0,
+    heartbeatInFlight: null, heartbeatDelayed: false, pollDelayed: false,
     clientId: createOperationId(), pendingRequest: null, pendingKind: null, creationUncertain: false,
     // C5-D2 批次计划：一次确认提案（冻结）与执行期事实状态。进度只由服务端事实事件驱动（persistedCount/total），
     // 无定时器假增长；心跳由协调器内部负责。
@@ -499,7 +520,29 @@ export default {
       const id = this.workspace && typeof this.workspace.getIdentity === 'function' ? this.workspace.getIdentity() : { workbookId: this.workbookId }
       return JSON.stringify({ workbookId: id.workbookId, branchId: id.branchId, generation: id.generation })
     },
-    busy() { return this.activeRun || this.syncRequired }, statusLabel() { return this.label(this.run.status) },
+    busy() { return this.activeRun || this.syncRequired },
+    askBeforeOverwrite() { return this.embeddedMode ? this.viewMode === 'task' : this.useAgent },
+    overwriteRequest() {
+      const run = this.run
+      if (!run || !['WAITING_USER', 'PAUSED'].includes(run.status)) return null
+      const request = run.overwriteRequest
+      if (!request || !request.token || !request.sheetName || !request.range || !(request.occupiedCount > 0)) return null
+      return request
+    },
+    statusLabel() { return this.overwriteRequest ? '等待确认覆盖' : this.label(this.run.status) },
+    displaySteps() {
+      const run = this.run
+      if (!run || !run.plan || !Array.isArray(run.plan.steps)) return []
+      if (!['FAILED', 'CANCELLED'].includes(run.status)) return run.plan.steps
+      // 受控调用终止时，服务端可能仍保留上一次的步骤快照。只调整时间线，不改执行记录。
+      return run.plan.steps.map((step, index) => {
+        if (step.status === 'PENDING') return { ...step, status: 'NOT_EXECUTED' }
+        if (step.status !== 'RUNNING') return step
+        const call = run.call
+        const neverClaimed = index === run.stepIndex && call && call.status === 'CANCELLED' && call.resolution === 'never-claimed'
+        return { ...step, status: neverClaimed ? 'NOT_EXECUTED' : 'UNCONFIRMED' }
+      })
+    },
     // 阶段 2B：只读 query_rows 步骤结果（服务端 outputs[stepId].dataSummary 为有界 querySummary）。
     queryRowsResults() {
       const run = this.run
@@ -605,13 +648,19 @@ export default {
       return this.activeToolTab === 'artifacts'
     },
     showBatchTool() {
-      return this.activeToolTab === 'batch'
+      return this.activeToolTab === 'batch' && (this.taskMode || this.batchCloseGuard)
+    },
+    taskMode() {
+      return !this.embeddedMode || this.viewMode === 'task'
+    },
+    showRunCard() {
+      return !!(this.run && this.run.runId && (this.taskMode || this.run.kind === 'CONTROLLED_WRITE' || this.busy))
     },
     hasWorkbenchControls() {
       return this.enabled || this.controlledWritesEnabled || this.resultSheetWritesEnabled || !!this.workbookId
     },
     hasActiveHarnessContent() {
-      return !!(this.run && this.run.runId) || !!this.batchProposal || !!this.batchRunState || this.syncRequired || !!this.error || this.resultPreviewOpen || !!this.activeToolTab
+      return this.showRunCard || !!this.batchRunState || this.syncRequired || !!this.error || this.resultPreviewOpen || this.showSheetTool || this.showArtifactsTool
     } },
   watch: {
     batchRecoveryIdentityKey() { this.resetRecoveryIdentity() },
@@ -695,7 +744,7 @@ export default {
         }
       } catch (e) {
         if (generation === this.generation && this.run && this.run.runId === id) {
-          this.eventsError = (e && e.message) ? e.message : '执行记录加载失败'
+          this.eventsError = isNetworkDelay(e) ? '执行记录加载超时，请重试。' : (e && e.message) || '执行记录加载失败'
         }
       } finally {
         if (generation === this.generation && (!this.run || this.run.runId === id)) {
@@ -880,6 +929,9 @@ export default {
     },
     beginStateChange() {
       clearTimeout(this.timer); clearInterval(this.heartbeatTimer)
+      this.heartbeatInFlight = null
+      this.heartbeatDelayed = false
+      this.pollDelayed = false
       this.responseEpoch++
       this.resetBatchDiscovery()
       this.readDisplayResults = []; this.readDisplayRunId = null; this.readDisplayLoading = false; this.readDisplayError = ''
@@ -952,7 +1004,7 @@ export default {
       const stored = sessionStorage.getItem('agentReport:create:' + this.workbookId)
       if (stored) { const record = JSON.parse(stored); if (!record.request || String(record.request.workbookId) !== String(this.workbookId) || !['PLAN_AGENT', 'CONTROLLED_WRITE'].includes(record.kind)) throw new Error('创建核实记录无效，保持保护'); this.pendingRequest = record.request; this.pendingKind = record.kind; this.creationUncertain = true }
     },
-    label(s) { return ({ QUEUED: '排队', PLANNING: '制定计划', EXECUTING: '执行中', REPLANNING: '修订计划', VERIFYING: '验证', WAITING_USER: '等待补充', PAUSED: '暂停', CANCELLING: '核实停止', CANCELLED: '已停止', COMPLETED: '完成', FAILED: '失败', PENDING: '待执行', RUNNING: '执行中', SUCCEEDED: '已验证', SUPERSEDED: '被新计划替代' })[s] || s },
+    label(s) { return ({ QUEUED: '排队', PLANNING: '制定计划', EXECUTING: '执行中', REPLANNING: '修订计划', VERIFYING: '验证', WAITING_USER: '等待补充', PAUSED: '暂停', CANCELLING: '核实停止', CANCELLED: '已停止', COMPLETED: '完成', FAILED: '失败', PENDING: '待执行', RUNNING: '执行中', SUCCEEDED: '已验证', SUPERSEDED: '被新计划替代', NOT_EXECUTED: '未执行', UNCONFIRMED: '结果未确认' })[s] || s },
     async attach() {
       this.beginStateChange()
       const generation = ++this.generation
@@ -996,6 +1048,7 @@ export default {
       if (!this.activeRun) { this.workspace.lock(false); this.$emit('busy', false) }
     },
     async start(goal, conversationId) {
+      if (this.embeddedMode && this.viewMode !== 'task') throw new Error('请切换到任务模式后提交任务')
       if (this.creationUncertain) throw new Error('RESULT_UNKNOWN: 请先核实原创建请求')
       if (!this.enabled || !this.controlledWritesEnabled || this.busy || this.operating) throw new Error('智能体写入入口未开启，可核实或取消已有任务')
       this.beginStateChange()
@@ -1258,6 +1311,7 @@ export default {
     /** 打开提案构建：目标 Sheet 清单来自工作区快照（既有 workspace 端点，只读）。
      *  每对默认同名 Sheet（结果元数据带来源 Sheet 名时优先），否则回退首个 Sheet；A1 起始。 */
     async openBatchProposalEntry() {
+      if (this.embeddedMode && this.viewMode !== 'task') return
       if (this.busy || this.operating || this.batchRunning) { this.batchEntryError = '已有任务或批次计划正在进行，不能新建批量写入提案'; return }
       const ticket = this.stateTicket()
       this.batchEntryOpen = true; this.batchEntryError = ''; this.batchEntryPreview = null; this.batchEntryPairs = []; this.batchEntrySheetOptions = []
@@ -1414,6 +1468,7 @@ export default {
     },
     /** 确认即执行：捕获授权 → prepare 基线 → 冻结登记请求 → 协调器 run。进度/逐 Sheet 状态只由服务端事实事件更新。 */
     async confirmBatchPlan() {
+      if (this.embeddedMode && this.viewMode !== 'task') return
       const proposal = this.batchProposal
       if (!proposal) { this.batchError = '请先创建批量写入计划提案'; return }
       if (this.creationUncertain) { this.batchError = 'RESULT_UNKNOWN: 请先核实原创建请求'; return }
@@ -1705,14 +1760,25 @@ export default {
     publishOrdinary(error) {
       if (this.run && this.run.entryPoint === 'ordinary-ai') this.$emit('ordinary-result', { run: this.run, error: error && error.message })
     },
+    async renewLease() {
+      if (!this.activeRun || ['PAUSED', 'CANCELLING'].includes(this.run.status)) return
+      if (this.heartbeatInFlight && this.currentTicket(this.heartbeatInFlight)) return
+      const ticket = this.stateTicket(this.run.runId)
+      this.heartbeatInFlight = ticket
+      try {
+        await agentRequest('/runs/' + ticket.runId + '/lease-heartbeat', { fencingToken: this.run.fencingToken, lightweight: true })
+        if (this.currentTicket(ticket)) this.heartbeatDelayed = false
+      } catch (e) {
+        if (!this.currentTicket(ticket) || !this.activeRun) return
+        this.heartbeatDelayed = isNetworkDelay(e)
+        if (!this.heartbeatDelayed) this.error = e.message
+      } finally {
+        if (this.heartbeatInFlight === ticket) this.heartbeatInFlight = null
+      }
+    },
     schedule() {
       clearTimeout(this.timer); clearInterval(this.heartbeatTimer)
-      this.heartbeatTimer = setInterval(() => {
-        if (this.activeRun && !['PAUSED', 'CANCELLING'].includes(this.run.status)) {
-          const ticket = this.stateTicket(this.run.runId)
-          agentRequest('/runs/' + this.run.runId + '/lease-heartbeat', { fencingToken: this.run.fencingToken }).catch(e => { if (this.currentTicket(ticket)) this.error = e.message })
-        }
-      }, 20000)
+      this.heartbeatTimer = setInterval(this.renewLease, 20000)
       this.timer = setTimeout(this.poll, 500)
     },
     async poll() {
@@ -1726,14 +1792,25 @@ export default {
       const id = this.run.runId
       const generation = this.generation
       const ticket = this.stateTicket(id)
+      let readingProgress = true
+      const delayed = setTimeout(() => {
+        if (this.currentTicket(ticket) && readingProgress) this.pollDelayed = true
+      }, 60000)
       try {
         const latest = await getAgent(id)
         if (!this.acceptRun(latest, ticket)) return
         this.syncRequired = true
-        const after = this.events.length ? this.events[this.events.length - 1].sequence : 0
-        const events = await agentRequest('/runs/' + id + '/events?after=' + after, null, 'get')
-        if (!this.currentTicket(ticket)) return
-        this.events = this.events.concat(events).slice(-200)
+        if (this.activeRun) {
+          const after = this.events.length ? this.events[this.events.length - 1].sequence : 0
+          const events = await agentRequest('/runs/' + id + '/events?after=' + after, null, 'get')
+          if (!this.currentTicket(ticket)) return
+          this.events = this.events.concat(events).slice(-200)
+        } else {
+          // Trace retrieval is independent of draft synchronization and must not block unlocking.
+          this.loadRunEvents()
+        }
+        readingProgress = false
+        this.pollDelayed = false
         if (this.run.status === 'EXECUTING' && this.run.call && this.run.call.transportVersion === 2 && this.run.call.status === 'PENDING') {
           const call = await agentRequest('/runs/' + id + '/controlled-claims', { clientId: this.clientId, fencingToken: this.run.fencingToken })
           if (!this.currentTicket(ticket)) throw new Error('页面或核实操作已切换，不执行旧调用')
@@ -1759,8 +1836,18 @@ export default {
         }
         if (!this.activeRun) { clearInterval(this.heartbeatTimer); await this.synchronize(generation); await this.loadReadDisplayResults() }
         this.publishOrdinary()
-      } catch (e) { if (this.currentTicket(ticket)) { if (e.run) this.acceptRun(e.run, ticket); this.error = e.message; this.publishOrdinary(e) } }
-      finally { this.polling = false; if (this.currentTicket(ticket) && this.activeRun && !this.operating) this.timer = setTimeout(this.poll, 2000) }
+      } catch (e) {
+        if (!this.currentTicket(ticket)) return
+        this.pollDelayed = readingProgress && this.activeRun && isNetworkDelay(e)
+        if (this.pollDelayed) return
+        if (e.run) this.acceptRun(e.run, ticket)
+        this.error = e.message
+        this.publishOrdinary(e)
+      } finally {
+        clearTimeout(delayed)
+        this.polling = false
+        if (this.currentTicket(ticket) && this.activeRun && !this.operating) this.timer = setTimeout(this.poll, 2000)
+      }
     },
     async stop() { if (this.operating) return; this.beginStateChange(); const ticket = this.stateTicket(this.run.runId); this.operating = true; this.syncRequired = true; this.workspace.lock(true); const generation = this.generation;
       try { const run = await agentRequest('/runs/' + this.run.runId + '/cancel', {});
@@ -1791,6 +1878,27 @@ export default {
         if (!await this.refreshRun(ticket)) return
         this.error = ''; if (this.activeRun) this.schedule(); else await this.synchronize(generation)
       } catch (e) { await this.reconcileStateError(ticket, e) } finally { if (this.currentTicket(ticket)) this.operating = false }
+    },
+    async confirmOverwrite() {
+      if (this.operating || !this.overwriteRequest) return
+      const { token } = this.overwriteRequest
+      this.beginStateChange()
+      const ticket = this.stateTicket(this.run.runId)
+      this.operating = true
+      this.syncRequired = true
+      this.workspace.lock(true)
+      try {
+        const run = await agentRequest('/runs/' + ticket.runId + '/confirm-overwrite', { token })
+        if (!this.currentTicket(ticket)) return
+        if (!this.acceptRun(run, ticket)) throw new Error('覆盖确认状态已变化，请核实任务进度')
+        this.error = ''
+        if (this.activeRun) this.schedule()
+        else await this.synchronize(ticket.generation)
+      } catch (e) {
+        await this.reconcileStateError(ticket, e)
+      } finally {
+        if (this.currentTicket(ticket)) this.operating = false
+      }
     },
     async sendAnswer() {
       if (this.operating) return

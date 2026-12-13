@@ -3,10 +3,14 @@ import { getToken } from '@/utils/auth'
 
 // Stable server request/call IDs provide idempotency. Do not suppress an identical receipt retry.
 const agentHttp = axios.create({ baseURL: process.env.VUE_APP_BASE_API, timeout: 60000 })
+const TASK_REQUEST_TIMEOUT_MS = 180000
 
 export async function agentRequest(path, data, method = 'post') {
   const token = getToken()
+  // A stalled heartbeat must finish before the current two-minute lease expires.
+  const longTask = /^\/(runs|workspace)(?:[/?]|$)/.test(path) && !path.endsWith('/lease-heartbeat')
   const result = await agentHttp.request({ url: '/ai/agent' + path, method, data,
+    ...(longTask ? { timeout: TASK_REQUEST_TIMEOUT_MS } : {}),
     headers: { 'Content-Type': 'application/json', Authorization: token ? 'Bearer ' + token : '' } })
   const response = result.data
   if (!response || response.code !== 200) {

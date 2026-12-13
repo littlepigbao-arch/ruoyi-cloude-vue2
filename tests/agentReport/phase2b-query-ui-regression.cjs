@@ -604,6 +604,28 @@ function loadChatApi(state) {
     return instance
   }
 
+  await test('terminal task timeline distinguishes unclaimed writes from unknown outcomes without changing the plan', () => {
+    const steps = [{ status: 'SUCCEEDED' }, { status: 'RUNNING' }, { status: 'PENDING' }]
+    const panel = makeTaskPanel({
+      runId: 'run', status: 'FAILED', stepIndex: 1, plan: { steps },
+      call: { status: 'CANCELLED', resolution: 'never-claimed' }
+    })
+    const labels = () => taskPanel.computed.displaySteps.call(panel).map(step => panel.label(step.status))
+    for (const status of ['FAILED', 'CANCELLED']) {
+      panel.run.status = status
+      assert.deepEqual(labels(), ['已验证', '未执行', '未执行'])
+      assert.equal(taskPanel.computed.activeRun.call(panel), false)
+    }
+    panel.run.call = { status: 'UNKNOWN' }
+    assert.deepEqual(labels(), ['已验证', '结果未确认', '未执行'])
+    assert.deepEqual(steps.map(step => step.status), ['SUCCEEDED', 'RUNNING', 'PENDING'])
+    for (const status of ['EXECUTING', 'CANCELLING', 'PAUSED']) {
+      panel.run.status = status
+      assert.strictEqual(taskPanel.computed.displaySteps.call(panel), steps)
+      assert.equal(taskPanel.computed.activeRun.call(panel), true)
+    }
+  })
+
   await test('queryRowsResults shows bounded hits for query_rows steps only', () => {
     const hits = Array.from({ length: 7 }, (_, i) => ({ sheetName: 'S', address: 'A' + (i + 2), matchedValue: 'v' + i, values: {} }))
     const panel = makeTaskPanel({
