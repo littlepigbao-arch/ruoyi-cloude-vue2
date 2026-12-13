@@ -15,6 +15,13 @@
     <el-form ref="form" :model="session.form" label-width="118px" :disabled="locked">
       <el-row :gutter="16">
         <el-col :span="12">
+          <el-form-item label="查询型号" prop="query_model" :rules="requiredText('查询型号')">
+            <el-input v-model="session.form.query_model" maxlength="64" placeholder="如 C919-700" clearable />
+          </el-form-item>
+        </el-col>
+      </el-row>
+      <el-row :gutter="16">
+        <el-col :span="12">
           <el-form-item label="文件号" prop="file_no" :rules="requiredText('文件号')">
             <el-input v-model="session.form.file_no" maxlength="64" placeholder="如 E-C971JB118" clearable />
           </el-form-item>
@@ -262,6 +269,7 @@ export default {
     buildPayload () {
       const form = this.session.form
       const payload = {
+        query_model: form.query_model.trim(),
         file_no: form.file_no.trim(),
         version: form.version.trim(),
         msn: form.msn.trim(),

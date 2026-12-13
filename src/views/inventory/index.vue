@@ -39,6 +39,7 @@ import { createKeyStore } from '@/api/inventory/idempotency'
 function newGenerateSession () {
   return {
     form: {
+      query_model: 'C919-700',
       file_no: '',
       version: '',
       msn: '',
