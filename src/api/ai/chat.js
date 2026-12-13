@@ -84,6 +84,55 @@ export async function getHistory(conversationId) {
   return data
 }
 
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function looksLikeQueryResult(value) {
+  return isObject(value) && ['status', 'complete', 'pages', 'hits', 'totals'].some(
+    (key) => Object.prototype.hasOwnProperty.call(value, key))
+}
+
+function queryPageError(message, status, body) {
+  const err = new Error(message || '查询接口返回异常')
+  err.status = status || 0
+  err.body = body
+  err.isQueryPageError = true
+  return err
+}
+
+/**
+ * 只读查询分页接口（阶段 2B 复审 P2）：POST /ai/chat/query。
+ * 入参 `{workbookId, spec}`，spec 与聊天两段式 queryResult.query 同构，可附 cursor/pageSize。
+ * 返回与聊天 queryResult 相同结构（已解包为 queryResult 本体，不返回 {code,msg,data} 外壳）。
+ * 失败时抛出带 `status` 的 Error：cursor 失效/非法 spec 由后端以 409 返回，
+ * msg 含 QUERY_CURSOR_STALE / QUERY_CURSOR_INVALID / QUERY_SPEC_INVALID。
+ * @param {object} payload {workbookId, spec}
+ * @returns {Promise<object>} queryResult
+ */
+export async function queryChatPage(payload) {
+  try {
+    const data = await aiHttp.post('/ai/chat/query', payload)
+    if (isObject(data) && data.code !== undefined && Number(data.code) !== 200) {
+      throw queryPageError(data.msg || '查询接口返回异常', Number(data.code), data)
+    }
+    // 兼容两种返回：R 外壳 {code,msg,data} 或直接 queryResult。
+    if (isObject(data) && data.data !== undefined) {
+      if (looksLikeQueryResult(data.data)) return data.data
+      throw queryPageError('查询接口返回异常：缺少查询结果', data.code, data)
+    }
+    if (looksLikeQueryResult(data)) return data
+    throw queryPageError('查询接口返回异常：缺少查询结果', 0, data)
+  } catch (error) {
+    if (error && error.isQueryPageError) throw error
+    const response = error && error.response
+    const body = response && response.data
+    const message = (isObject(body) && (body.msg || body.message)) || (error && error.message) || '查询接口返回异常'
+    const status = (response && response.status) || (isObject(body) && body.code) || 0
+    throw queryPageError(message, Number(status), body)
+  }
+}
+
 /**
  * 检测 AI 回复是否表明它"拒绝了"该指令（误判前端能力）
  * 触发条件：回复文本含特定关键词，且用户请求本质是表格操作
@@ -134,5 +183,6 @@ function randomUuid() {
 }
 
 export default {
-  sendChat
+  sendChat,
+  queryChatPage
 }

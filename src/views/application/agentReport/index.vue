@@ -1,93 +1,144 @@
 <template>
-  <div class="app-container">
-    <el-alert v-if="conflictDrafts.length" title="已保留同步前的本地编辑草稿，可下载后进行人工合并" type="warning" :closable="false" />
-    <el-button v-if="conflictDrafts.length" size="mini" @click="downloadConflictDrafts">下载保留的编辑草稿</el-button>
-    <el-button v-if="branchCheckoutUncertain && !versionDialogVisible" :disabled="persistBusy" size="mini" type="warning" @click="reconcileBranchCheckout">核实分支切换</el-button>
-    <el-row :gutter="10" class="mb8">
-      <el-col :span="1.5">
-        <el-upload
-          class="upload-demo"
-          action="#"
-          :auto-upload="false"
-          :show-file-list="false"
-          :before-upload="beforeUpload"
-          :on-change="handleFileChange"
-          accept=".xlsx,.xls"
-        >
+  <div class="app-container agent-report-page">
+    <!-- 顶部异常与冲突横幅（仅在存在保留草稿或待核实分支时出现） -->
+    <div v-if="conflictDrafts.length || (branchCheckoutUncertain && !versionDialogVisible)" class="workspace-banners">
+      <div v-if="conflictDrafts.length" class="workspace-banner workspace-banner--warn">
+        <span class="workspace-banner__text">
+          <i class="el-icon-warning"></i>
+          已保留同步前的本地编辑草稿（{{ conflictDrafts.length }} 份），可下载后进行人工合并
+        </span>
+        <el-button size="mini" type="warning" plain @click="downloadConflictDrafts">下载保留的编辑草稿</el-button>
+      </div>
+      <div v-if="branchCheckoutUncertain && !versionDialogVisible" class="workspace-banner workspace-banner--warn">
+        <span class="workspace-banner__text">
+          <i class="el-icon-warning-outline"></i>
+          当前分支切换结果尚未核实，请先核实再继续修改
+        </span>
+        <el-button :disabled="persistBusy" size="mini" type="warning" @click="reconcileBranchCheckout">核实分支切换</el-button>
+      </div>
+    </div>
+
+    <!-- 现代顶部工作台工具栏 -->
+    <header class="workspace-header">
+      <div class="workspace-header__left">
+        <el-tooltip :content="sidebarCollapsed ? '展开文档列表' : '收起文档列表'" placement="bottom">
+          <el-button
+            size="mini"
+            class="header-icon-btn"
+            :icon="sidebarCollapsed ? 'el-icon-s-unfold' : 'el-icon-s-fold'"
+            :aria-label="sidebarCollapsed ? '展开文档列表' : '收起文档列表'"
+            @click="toggleSidebar"
+          />
+        </el-tooltip>
+
+        <div class="workspace-title-group">
+          <span class="workspace-doc-name" :title="currentDocumentName || '未命名工作簿'">
+            {{ currentDocumentName || '未命名工作簿' }}
+          </span>
+          <span v-if="currentDocumentId" class="workspace-pill workspace-pill--branch" :title="'当前分支：' + (currentBranchName || 'main')">
+            <i class="el-icon-share"></i>
+            <span class="workspace-pill__label">{{ currentBranchName || 'main' }}</span>
+          </span>
+          <span v-if="pendingChanges.length" class="workspace-pill workspace-pill--dirty">
+            未提交 {{ pendingChanges.length }}
+          </span>
+          <span v-if="historyPreview" class="workspace-pill workspace-pill--preview">
+            历史只读预览
+          </span>
+          <el-tag v-if="largeDataMode" type="warning" size="mini" effect="dark" class="workspace-large-tag">
+            大数据模式 · {{ formatLargeDataStats() }}
+          </el-tag>
+        </div>
+      </div>
+
+      <div class="workspace-header__right">
+        <!-- 文件与数据组 -->
+        <div class="toolbar-group">
+          <el-button
+            type="warning"
+            plain
+            icon="el-icon-document"
+            size="mini"
+            @click="createNewSheet"
+          >新建表格</el-button>
+          <el-upload
+            class="upload-inline"
+            action="#"
+            :auto-upload="false"
+            :show-file-list="false"
+            :before-upload="beforeUpload"
+            :on-change="handleFileChange"
+            accept=".xlsx,.xls"
+          >
+            <el-button
+              type="primary"
+              plain
+              icon="el-icon-upload2"
+              size="mini"
+            >导入Excel</el-button>
+          </el-upload>
+          <el-button
+            type="success"
+            plain
+            icon="el-icon-download"
+            size="mini"
+            @click="handleExport"
+            :disabled="!hasData"
+          >导出Excel数据</el-button>
+          <el-button plain size="mini" :disabled="!hasData" @click="handleSnapshotExport">完整备份JSON</el-button>
+        </div>
+
+        <span class="toolbar-divider" />
+
+        <!-- 保存与版本组 -->
+        <div class="toolbar-group">
+          <el-button
+            type="primary"
+            icon="el-icon-check"
+            size="mini"
+            @click="saveCurrentWorkbook(true)"
+            :disabled="!hasData"
+          >保存</el-button>
+          <el-tooltip content="开启后自动保存草稿；关闭时仅手动保存，切换工作簿或预览历史版本前需先保存" placement="bottom">
+            <span class="autosave-toggle" :class="{ 'autosave-toggle--off': !autoSaveEnabled }">
+              <span class="autosave-toggle__label">自动保存</span>
+              <el-switch v-model="autoSaveEnabled" @change="onAutoSaveChange" />
+              <span v-if="!autoSaveEnabled" class="autosave-toggle__hint">自动保存已关闭，请记得手动保存</span>
+            </span>
+          </el-tooltip>
           <el-button
             type="primary"
             plain
-            icon="el-icon-upload2"
+            icon="el-icon-time"
             size="mini"
-          >导入Excel</el-button>
-        </el-upload>
-      </el-col>
-      <el-col :span="1.5">
-        <el-button
-          type="primary"
-          plain
-          icon="el-icon-time"
-          size="mini"
-          @click="openVersionDialog"
-          :disabled="!currentDocumentId"
-        >版本管理</el-button>
-      </el-col>
-      <el-col :span="1.5">
-        <el-button
-          type="success"
-          plain
-          icon="el-icon-download"
-          size="mini"
-          @click="handleExport"
-          :disabled="!hasData"
-        >导出Excel数据</el-button>
-        <el-button plain size="mini" :disabled="!hasData" @click="handleSnapshotExport">完整备份JSON</el-button>
-      </el-col>
-      <el-col :span="1.5">
-        <el-button
-          type="warning"
-          plain
-          icon="el-icon-document"
-          size="mini"
-          @click="createNewSheet"
-        >新建表格</el-button>
-      </el-col>
-      <el-col :span="1.5">
-        <el-button
-          type="primary"
-          plain
-          icon="el-icon-check"
-          size="mini"
-          @click="saveCurrentWorkbook(true)"
-          :disabled="!hasData"
-        >保存</el-button>
-      </el-col>
-      <el-col :span="1.5">
-        <el-button
-          type="info"
-          plain
-          icon="el-icon-delete"
-          size="mini"
-          @click="clearSheet"
-          :disabled="!hasData"
-        >清空数据</el-button>
-      </el-col>
-      <el-col v-if="largeDataMode" :span="1.5">
-        <el-tag type="warning" size="small" effect="dark">
-          大数据模式 · {{ formatLargeDataStats() }}
-        </el-tag>
-      </el-col>
-      <right-toolbar :showSearch.sync="showSearch" @queryTable="getList"></right-toolbar>
-    </el-row>
+            @click="openVersionDialog"
+            :disabled="!currentDocumentId"
+          >版本管理</el-button>
+          <el-button
+            type="info"
+            plain
+            icon="el-icon-delete"
+            size="mini"
+            @click="clearSheet"
+            :disabled="!hasData"
+          >清空数据</el-button>
+        </div>
 
-    <el-alert
-      title="提示信息"
-      :description="statusMessage"
-      type="info"
-      :closable="false"
-      show-icon
-      class="mb8"
-    />
+        <span class="toolbar-divider" />
+
+        <!-- AI 助手入口（支持关闭后随时重开 / 收起展开） -->
+        <el-button
+          size="mini"
+          class="ai-trigger-btn"
+          :class="{ 'ai-trigger-btn--active': aiPanelVisible, 'ai-trigger-btn--busy': agentLocked || aiExecutionInProgress }"
+          icon="el-icon-magic-stick"
+          @click="openOrToggleAiPanel"
+        >
+          <span v-if="agentLocked || aiExecutionInProgress" class="ai-trigger-dot" />
+          {{ aiPanelVisible ? 'AI 助手' : '打开 AI 助手' }}
+        </el-button>
+      </div>
+    </header>
 
     <transition name="persist-fade">
       <div v-if="persistBusy" class="persist-mask" @click.stop @mousedown.stop @keydown.stop>
@@ -109,38 +160,57 @@
       </div>
     </transition>
 
+    <!-- 主工作区：左侧文档列表 + 中间 Univer 表格 + 右侧停靠 AI 面板 -->
     <div class="content-row">
       <document-list
+        v-show="!sidebarCollapsed"
         :documents="documents"
         :active-id="currentDocumentId"
         @select="loadDocument"
         @delete="deleteDocument"
         @rename="openRenameDialog"
         @refresh="fetchDocuments"
+        @toggle-collapse="toggleSidebar"
       />
       <div class="univer-container">
         <div ref="univerContainer" id="univer-container" class="univer-wrapper"></div>
       </div>
+
+      <!-- AI 助手面板（默认右侧停靠分栏，支持宽窄切换、悬浮拖拽与悬浮球收起） -->
+      <ai-chat-panel
+        ref="aiChatPanel"
+        :univerAPI="univerAPI"
+        :workbook="activeWorkbook"
+        :workbook-id="currentDocumentId"
+        :agent-workspace="agentWorkspaceAdapter"
+        :style="batchPersistPanelStyle"
+        :agent-locked="agentLocked"
+        :read-only="historyPreview || persistBusy"
+        :visible.sync="aiPanelVisible"
+        :use-mock.sync="aiUseMock"
+        :allow-mock-fallback="true"
+        :large-data-mode="largeDataMode"
+        :workbook-stats="workbookStats"
+        @executed="onAiExecuted"
+        @rollback="rollbackAiOperation"
+        @execution-state="aiExecutionInProgress = $event"
+        @layout-change="scheduleUniverResize"
+      />
     </div>
 
-    <!-- AI 助手悬浮面板 -->
-    <ai-chat-panel
-      :univerAPI="univerAPI"
-      :workbook="activeWorkbook"
-      :workbook-id="currentDocumentId"
-      :agent-workspace="agentWorkspaceAdapter"
-      :style="batchPersistPanelStyle"
-      :agent-locked="agentLocked"
-      :read-only="historyPreview || persistBusy"
-      :visible.sync="aiPanelVisible"
-      :use-mock.sync="aiUseMock"
-      :allow-mock-fallback="true"
-      :large-data-mode="largeDataMode"
-      :workbook-stats="workbookStats"
-      @executed="onAiExecuted"
-      @rollback="rollbackAiOperation"
-      @execution-state="aiExecutionInProgress = $event"
-    />
+    <!-- 底部紧凑状态栏 -->
+    <footer class="workspace-statusbar">
+      <div class="workspace-statusbar__left" :title="statusMessage">
+        <span class="status-dot" :class="{ 'status-dot--busy': persistBusy || agentLocked || aiExecutionInProgress, 'status-dot--ready': hasData && !persistBusy && !agentLocked }" />
+        <span class="status-text">{{ statusMessage }}</span>
+      </div>
+      <div class="workspace-statusbar__right">
+        <span v-if="hasData && workbookStats && workbookStats.sheetCount">
+          {{ workbookStats.sheetCount }} 个工作表 · {{ workbookStats.populatedCells || 0 }} 个已填单元格
+        </span>
+        <span v-if="headCommitId" class="status-head">HEAD {{ String(headCommitId).slice(0, 8) }}</span>
+      </div>
+    </footer>
 
     <!-- 重命名文档对话框 -->
     <el-dialog
@@ -166,7 +236,7 @@
       </div>
     </el-dialog>
 
-    <el-dialog title="版本管理" :visible.sync="versionDialogVisible" width="760px" append-to-body>
+    <el-dialog title="版本管理" :visible.sync="versionDialogVisible" width="780px" append-to-body>
       <el-alert
         :title="'当前分支：' + (currentBranchName || 'main') + ' · HEAD：' + (headCommitId || '无')"
         :description="'未提交变化：' + pendingChanges.length + ' 项'"
@@ -267,6 +337,7 @@ import {
 } from '@univerjs/presets'
 import { UniverSheetsCorePreset } from '@univerjs/preset-sheets-core'
 import UniverPresetSheetsCoreZhCN from '@univerjs/preset-sheets-core/locales/zh-CN'
+import { batchRecoveryClean } from './batch-plan-recovery'
 import { UniverSheetsConditionalFormattingPreset } from '@univerjs/preset-sheets-conditional-formatting'
 import sheetsConditionalFormattingZhCN from '@univerjs/preset-sheets-conditional-formatting/locales/zh-CN'
 import { UniverSheetsFilterPreset } from '@univerjs/preset-sheets-filter'
@@ -295,6 +366,9 @@ import AiChatPanel from './components/AiChatPanel.vue'
 import DocumentList from './components/DocumentList.vue'
 import { agentWorkspace, activeAgent, getEffectBatches, reconcileEffect, getBatchPlan } from '@/api/ai/agent'
 import { executeControlledWrite, sameControlledSnapshot, sameControlledFormatSnapshot, sameControlledFormatTransition, sameControlledFilterSnapshot, sameControlledFilterTransition, sameControlledFormulaSnapshot, sameControlledFormulaTransition, sameControlledMergeSnapshot, sameControlledMergeTransition, sameControlledStructureSnapshot, sameControlledStructureTransition } from './controlled-write-executor'
+import { buildWorkbookScopes, validateWorkbookScopes, WORKBOOK_SCOPE_MODE } from './agent-workbook-scope'
+import { markSnapshotTruncated, MANUAL_SNAPSHOT_TRUNCATION_REASON } from './agent-query-view'
+import { readAutoSaveEnabled, writeAutoSaveEnabled, shouldBlockForUnsaved, UNSAVED_BLOCK_MESSAGE } from './agent-autosave-preference'
 import {
   listWorkbooks, getWorkbook, saveWorkbook, deleteWorkbook, renameWorkbook,
   getVersionStatus, saveWorkingState, discardWorkingState, createCommit, listCommits, getVersionSnapshot, restoreVersion,
@@ -322,6 +396,20 @@ const LARGE_DATA_AUTOSAVE_DELAY_MS = (function readLargeDataAutosaveDelayEnv() {
     return 0
   }
 })() || 60 * 1000 /* 60s */
+
+/**
+ * 复审 P3：自动保存开关的 localStorage 读取。浏览器/测试沙箱（无 window、无 localStorage、
+ * 访问被策略拒绝）都必须安全降级为 null，由纯模块回退默认开启。
+ */
+function resolveAutoSaveStorage() {
+  try {
+    if (typeof window !== 'undefined' && window && window.localStorage) return window.localStorage
+  } catch (e) { /* 隐私模式/策略拒绝：降级 */ }
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) return localStorage
+  } catch (e) { /* 降级 */ }
+  return null
+}
 // 纯导航命令不会改变工作簿数据，不能进入变更捕获和自动保存队列。
 const NON_MUTATING_SHEET_COMMANDS = new Set([
   'sheet.command.move-selection',
@@ -378,6 +466,7 @@ export default {
       // AI 助手面板状态
       aiPanelVisible: true,
       aiUseMock: false,
+      sidebarCollapsed: false,
       // 文档列表状态
       documents: [],
       currentDocumentId: null,
@@ -405,6 +494,8 @@ export default {
       headCommitId: null,
       pendingChanges: [],
       pendingActions: [],
+      // 载入/重载服务器草稿时原样恢复的流水基线（B14：区分“服务器草稿自带”与“载入后新增本地编辑”）
+      pendingRestoredCounts: { changes: 0, actions: 0 },
       versionDialogVisible: false,
       commitHistory: [],
       commitMessage: '',
@@ -415,6 +506,8 @@ export default {
       manualBeforeSnapshot: null,
       manualCaptureTimer: null,
       autosaveTimer: null,
+      // 复审 P3：自动保存开关（默认关闭；仅用户显式开启后才自动保存；关闭时切换/预览前有未保存修改则阻止）
+      autoSaveEnabled: readAutoSaveEnabled(resolveAutoSaveStorage()),
       persistBusy: false,
       persistProgress: 0,
       persistTitle: '正在保存表格…',
@@ -446,11 +539,14 @@ export default {
     agentWorkspaceAdapter() {
       return { lock: this.lockAgentWorkspace, prepare: this.prepareAgentWorkspace, apply: this.applyAgentSnapshot,
         saved: this.refreshAgentDraft, reload: this.reloadAgentDraft, applyControlled: this.applyControlledWrite,
-        acceptControlled: this.acceptControlledResult, syncControlled: this.syncControlledResult, captureAuthorization: this.captureAgentAuthorization, captureReadSelection: this.captureReadSelection,
+        acceptControlled: this.acceptControlledResult, syncControlled: this.syncControlledResult, captureAuthorization: this.captureAgentAuthorization, captureReadSelection: this.captureReadSelection, captureWorkbookAuthorization: this.captureWorkbookAuthorization,
         // C5-D3：批次计划产品级执行任务（runPersistTask 双收敛既有实现）与落盘事实核实编排（人工触发，不自动循环）
         runBatchPersistTask: this.runBatchPersistTask, reconcileBatchPlanFacts: this.reconcileBatchPlanFacts,
         // C5-D3 复审三轮 P1：取消终态本地接纳编排（服务端确认取消收敛后的草稿同步/版本核对/保护释放）
-        adoptCancelledBatchPlan: this.adoptCancelledBatchPlan }
+        adoptCancelledBatchPlan: this.adoptCancelledBatchPlan,
+        getIdentity: this.workspaceIdentity, captureBatchRecoveryState: this.captureBatchRecoveryState,
+        // 阶段 2B：普通聊天透传发送时加载的草稿版本（只读展示，不参与写入授权）。
+        getLoadedRevision: () => this.loadedRevision }
     },
     /**
      * C5-D3 复审 P1：批次运行期间（batchPersistActive）把 AI 助手面板容器（ai-chat-panel 根，
@@ -464,6 +560,8 @@ export default {
     }
   },
   mounted() {
+    // 复审 P3：自动保存关闭且存在未保存修改时，关闭/刷新页面必须走浏览器原生确认（不静默丢弃）。
+    if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('beforeunload', this.onBeforeUnload)
     try {
       for (let i = 0; i < sessionStorage.length; i++) {
         const key = sessionStorage.key(i)
@@ -476,6 +574,7 @@ export default {
     this.fetchDocuments()
   },
   beforeDestroy() {
+    if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener('beforeunload', this.onBeforeUnload)
     this.cancelExcelImport()
     clearTimeout(this.autosaveTimer)
     this.autosaveTimer = null
@@ -487,11 +586,68 @@ export default {
     this.disposeUniver()
   },
   methods: {
+    toggleSidebar() {
+      this.sidebarCollapsed = !this.sidebarCollapsed
+      this.scheduleUniverResize()
+    },
+    openOrToggleAiPanel() {
+      if (!this.aiPanelVisible) {
+        this.aiPanelVisible = true
+        this.$nextTick(() => {
+          const panel = this.$refs.aiChatPanel
+          if (panel && panel.collapsed && typeof panel.expand === 'function') panel.expand()
+          this.scheduleUniverResize()
+        })
+        return
+      }
+      const panel = this.$refs.aiChatPanel
+      if (panel && panel.collapsed && typeof panel.expand === 'function') panel.expand()
+      else if (panel && typeof panel.collapse === 'function') panel.collapse()
+      this.scheduleUniverResize()
+    },
+    scheduleUniverResize() {
+      this.$nextTick(() => {
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+          try { window.dispatchEvent(new Event('resize')) } catch (e) { /* ignore */ }
+        }
+      })
+    },
     lockAgentWorkspace(value) {
       if (!value && this.agentSyncRequired) return
       if (value) this.cancelExcelImport()
       this.agentLocked = value
       if (value) { clearTimeout(this.autosaveTimer); this.autosaveTimer = null }
+    },
+
+    // ============ 自动保存开关（复审 P3） ============
+    /** 当前未保存的本地修改数：已捕获的 pendingChanges + 尚未并入的 manualCommands（2s 合并窗口内）。 */
+    unsavedEditCount() {
+      const pending = Array.isArray(this.pendingChanges) ? this.pendingChanges.length : 0
+      const manual = Array.isArray(this.manualCommands) ? this.manualCommands.length : 0
+      return pending + manual
+    },
+    /** 切换开关：只写偏好并清理未决 timer；关闭时提示手动保存，绝不自动保存；开启也不补存。 */
+    onAutoSaveChange(enabled) {
+      const next = enabled === true
+      this.autoSaveEnabled = next
+      writeAutoSaveEnabled(resolveAutoSaveStorage(), next)
+      clearTimeout(this.autosaveTimer)
+      this.autosaveTimer = null
+      if (!next) {
+        this.statusMessage = '已关闭自动保存，请记得手动保存'
+        if (this.unsavedEditCount() > 0) this.$modal.msgWarning('已关闭自动保存，请记得手动保存')
+      } else {
+        this.statusMessage = '已开启自动保存'
+      }
+    },
+    /** beforeunload：仅在“自动保存关闭且仍有未保存修改”时交给浏览器原生确认；默认开启时不介入。 */
+    onBeforeUnload(event) {
+      if (!shouldBlockForUnsaved({ autoSaveEnabled: this.autoSaveEnabled, pendingCount: this.unsavedEditCount() })) return undefined
+      if (event) {
+        event.preventDefault()
+        event.returnValue = UNSAVED_BLOCK_MESSAGE
+      }
+      return UNSAVED_BLOCK_MESSAGE
     },
     captureReadSelection() {
       const sheet = this.univerAPI.getActiveWorkbook().getActiveSheet()
@@ -507,6 +663,29 @@ export default {
         branchVersion: this.branchVersion, fingerprint: JSON.stringify(this.getSnapshot()), activeSheetId: sheet.getSheetId(),
         writeScopes: selection && typeof selection.getA1Notation === 'function' ? [{ sheetId: sheet.getSheetId(), range: selection.getA1Notation() }] : [] }
     },
+    /** 普通 AI / 计划执行的工作簿级默认授权：冻结全工作簿已有 Sheet 的有限全表矩形，不发全量内容。 */
+    captureWorkbookAuthorization() {
+      const workbook = this.univerAPI.getActiveWorkbook()
+      const sheet = workbook.getActiveSheet()
+      const snapshot = this.getSnapshot()
+      const writeScopes = buildWorkbookScopes(snapshot)
+      return { identity: this.workspaceIdentity(), loadedRevision: this.loadedRevision, draftVersion: this.draftVersion,
+        branchVersion: this.branchVersion, fingerprint: JSON.stringify(snapshot), activeSheetId: sheet.getSheetId(),
+        writeScopes, scopeMode: WORKBOOK_SCOPE_MODE }
+    },
+    captureBatchRecoveryState() {
+      // Inspection never saves a dirty draft. A user must preserve edits and reopen the server draft
+      // before confirming recovery; this path does not introduce an automatic discard action.
+      // B14 实测修正：服务器草稿自带的 executedChanges/draftActions（批次回执把每批 action/change 追加进
+      // 草稿流水，刷新后由 applyVersionStatus 原样恢复）不是“用户本地编辑”，不应把恢复续派判成脏稿。
+      // 判据（batchRecoveryClean）：内容指纹仍等于载入指纹，且两数组不超过载入时恢复的基线。
+      const snapshot = this.getSnapshot()
+      const fingerprint = snapshot ? JSON.stringify(snapshot) : ''
+      const clean = batchRecoveryClean({ historyPreview: this.historyPreview, hasSnapshot: !!snapshot,
+        loadedFingerprint: this.loadedSnapshotFingerprint, fingerprint,
+        pendingChanges: this.pendingChanges.length, pendingActions: this.pendingActions.length, restored: this.pendingRestoredCounts })
+      return { identity: this.workspaceIdentity(), fingerprint, clean }
+    },
     async prepareAgentWorkspace(authorization) {
       if (!this.currentDocumentId || !this.currentBranchId || this.historyPreview || this.persistBusy) throw new Error('请先保存并打开可编辑的工作簿')
       if (authorization && (!sameWorkspace(this, authorization.identity) || authorization.loadedRevision !== this.loadedRevision || authorization.draftVersion !== this.draftVersion || authorization.branchVersion !== this.branchVersion || authorization.fingerprint !== JSON.stringify(this.getSnapshot()))) throw new Error('WRITE_VERSION_CONFLICT: 等待 AI 回复期间工作区已变化，请保留编辑并重新发起请求')
@@ -521,9 +700,15 @@ export default {
       const state = await agentWorkspace(this.currentDocumentId)
       if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，忽略旧工作区响应')
       const captured = authorization || this.captureAgentAuthorization()
-      if (!captured.writeScopes.length) throw new Error('请先选中允许写入的目标区域')
+      if (captured.scopeMode === WORKBOOK_SCOPE_MODE) {
+        const invalid = validateWorkbookScopes(captured.writeScopes, snapshot)
+        if (invalid) throw new Error(invalid)
+      } else if (!captured.writeScopes || !captured.writeScopes.length) {
+        throw new Error('请先选中允许写入的目标区域')
+      }
       state.activeSheetId = captured.activeSheetId
       state.writeScopes = captured.writeScopes
+      if (captured.scopeMode === WORKBOOK_SCOPE_MODE) state.scopeMode = WORKBOOK_SCOPE_MODE
       return state
     },
     async applyControlledWrite(manifest) {
@@ -768,6 +953,7 @@ export default {
       const state = await agentWorkspace(this.currentDocumentId)
       if (!isCurrent() || !sameWorkspace(this, identity) || String(state.workbookId) !== String(identity.workbookId) || String(state.branchId) !== String(identity.branchId)) throw new Error('工作簿、分支或任务核实操作已变化，忽略旧同步响应')
       if (!state.loadedRevision || !Number.isInteger(state.draftVersion) || !state.snapshot) throw new Error('服务器同步版本信息不完整')
+      if (options.beforeApply && !options.beforeApply()) throw new Error('核实期间本地编辑或恢复身份已变化，暂不载入服务器草稿')
       if (!options.skipPreserve) this.preserveLocalDraft()
       await this.applyAgentSnapshot(state.snapshot)
       if (!isCurrent() || !sameWorkspace(this, identity)) throw new Error('工作簿或任务核实操作已变化，保持保护状态')
@@ -932,9 +1118,11 @@ export default {
       if (!capture.changes.length) return
       this.pendingChanges = this.pendingChanges.concat(capture.changes)
       if (!skipAutosave) this.autosaveWorkingState()
-      this.statusMessage = this.largeDataMode
-        ? '大数据模式：已记录修改，将在停止操作 10 分钟后合并保存'
-        : '已记录 ' + capture.changes.length + ' 项人工修改（尚未提交）'
+      this.statusMessage = this.autoSaveEnabled === false
+        ? '已记录 ' + capture.changes.length + ' 项修改（自动保存已关闭，请手动保存）'
+        : (this.largeDataMode
+          ? '大数据模式：已记录修改，将在停止操作 10 分钟后合并保存'
+          : '已记录 ' + capture.changes.length + ' 项人工修改（尚未提交）')
     },
 
     // ============ 文档持久化 ============
@@ -979,7 +1167,8 @@ export default {
       // 已纳入版本管理的工作簿，“保存”只保存分支草稿，不生成 Commit，也不覆盖 HEAD。
       if (this.currentDocumentId) {
         this.flushManualChanges(true)
-        return this.autosaveWorkingState(true).then(() => {
+        // 复审 P3：手动“保存”是显式写操作，不受自动保存开关影响，直接走保存实现。
+        return this.performAutosaveWorkingState(true).then(() => {
           this.statusMessage = '当前分支草稿已保存（尚未提交）'
           if (showMsg) this.$modal.msgSuccess('草稿保存成功')
         }).catch(e => {
@@ -1362,7 +1551,7 @@ export default {
       if (!checkpoint || !Number.isInteger(checkpoint.savedDraftVersion) || typeof checkpoint.contentHash !== 'string' || !checkpoint.contentHash) {
         throw new Error('RESULT_UNKNOWN: 核实响应缺少可核对的检查点版本，保持保护并核实')
       }
-      const state = await this.reloadAgentDraft(() => sameWorkspace(this, identity), { skipPreserve: true })
+      const state = await this.reloadAgentDraft(() => sameWorkspace(this, identity), { skipPreserve: true, beforeApply: plan.canAdopt })
       if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，保持保护并核实')
       if (state.draftVersion !== checkpoint.savedDraftVersion || state.loadedRevision !== checkpoint.contentHash) {
         this.agentSyncRequired = true
@@ -1456,7 +1645,7 @@ export default {
       if (!checkpoint || !Number.isInteger(checkpoint.savedDraftVersion) || typeof checkpoint.contentHash !== 'string' || !checkpoint.contentHash) {
         throw new Error('RESULT_UNKNOWN: 核实响应缺少可核对的检查点版本，保持保护并核实')
       }
-      const state = await this.reloadAgentDraft(() => sameWorkspace(this, identity), { skipPreserve: true })
+      const state = await this.reloadAgentDraft(() => sameWorkspace(this, identity), { skipPreserve: true, beforeApply: plan.canAdopt })
       if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，保持保护并核实')
       if (state.draftVersion !== checkpoint.savedDraftVersion || state.loadedRevision !== checkpoint.contentHash) {
         this.agentSyncRequired = true
@@ -1475,11 +1664,18 @@ export default {
       if (this.agentLocked) return this.$modal.msgWarning('任务运行或待核实期间不能切换工作簿')
       if (!doc || !doc.workbookId || this.persistBusy) return
       if (String(doc.workbookId) === String(this.currentDocumentId) && !this.historyPreview) return
+      // 复审 P3：自动保存关闭且有未保存修改（含 2s 合并窗口内的 manualCommands）时阻止切换；
+      // 不自动保存、不静默丢弃，提示用户先手动“保存”。
+      if (shouldBlockForUnsaved({ autoSaveEnabled: this.autoSaveEnabled, pendingCount: this.unsavedEditCount() })) {
+        return this.$modal.msgWarning(UNSAVED_BLOCK_MESSAGE)
+      }
       const targetWorkbookId = doc.workbookId
       const loadGeneration = ++this.workspaceGeneration
       this.runPersistTask('正在切换文件…', updateProgress => {
         // 切换前先收口当前编辑，避免大数据模式尚未触发的延迟保存丢失。
         this.flushManualChanges(true)
+        // 复审 P3：关闭自动保存时不得在切换流程里替用户保存；若等待 UI 帧期间出现未捕获修改，停止切换。
+        if (this.autoSaveEnabled === false && this.pendingChanges.length) throw new Error(UNSAVED_BLOCK_MESSAGE)
         let saveCurrent = Promise.resolve()
         if (this.currentDocumentId && this.currentBranchId && this.pendingChanges.length) {
           const previousWorkbookId = this.currentDocumentId
@@ -2257,13 +2453,13 @@ export default {
           }
         })
 
-        return {
+        return markSnapshotTruncated({
           id: 'workbook-' + Date.now(),
           name: workbook.getName() || '工作簿',
           sheetOrder: sheetOrder,
           sheets: sheets,
           activeSheet: activeSheet || sheetOrder[0]
-        }
+        }, MANUAL_SNAPSHOT_TRUNCATION_REASON)
       } catch (e) {
         console.error('手动构建快照失败:', e)
         return null
@@ -2393,6 +2589,7 @@ export default {
       this.headCommitId = null
       this.pendingChanges = []
       this.pendingActions = []
+      this.pendingRestoredCounts = { changes: 0, actions: 0 }
       this.commitHistory = []
       this.historyPreview = false
     },
@@ -2422,6 +2619,8 @@ export default {
       if (draft && draft.draftActionsJson) {
         try { this.pendingActions = JSON.parse(draft.draftActionsJson) || [] } catch (e) { /* ignore */ }
       }
+      // 记录原样恢复的流水基线；captureBatchRecoveryState 只把超出基线的追加视为“新增本地编辑”
+      this.pendingRestoredCounts = { changes: this.pendingChanges.length, actions: this.pendingActions.length }
       return draft
     },
 
@@ -2444,6 +2643,9 @@ export default {
     },
 
     autosaveWorkingState(strict) {
+      // 复审 P3：自动保存关闭后不排 timer、不发保存请求；strict 调用也返回 resolved，
+      // 由调用方处理未保存状态（手动“保存”走 performAutosaveWorkingState(true)，不受开关影响）。
+      if (this.autoSaveEnabled === false) return Promise.resolve()
       if (!this.currentDocumentId || !this.currentBranchId || !this.pendingChanges.length) return Promise.resolve()
       if (this.largeDataMode && !strict) {
         clearTimeout(this.autosaveTimer)
@@ -2490,6 +2692,10 @@ export default {
     openVersionDialog() {
       if (this.agentLocked) return this.$modal.msgWarning('请先停止或完成智能体任务')
       if (!this.currentDocumentId) return
+      // 复审 P3：自动保存关闭且有未保存修改时阻止进入历史版本流程，先手动保存。
+      if (shouldBlockForUnsaved({ autoSaveEnabled: this.autoSaveEnabled, pendingCount: this.unsavedEditCount() })) {
+        return this.$modal.msgWarning(UNSAVED_BLOCK_MESSAGE)
+      }
       this.versionDialogVisible = true
       const identity = this.workspaceIdentity()
       return Promise.all([this.loadVersionStatus(), listCommits(identity.workbookId).then(res => {
@@ -2742,12 +2948,17 @@ export default {
 
     previewVersion(row) {
       if (!row || !row.commitId) return
+      // 复审 P3：自动保存关闭且有未保存修改时阻止预览历史版本（不自动保存、不静默丢弃）。
+      if (shouldBlockForUnsaved({ autoSaveEnabled: this.autoSaveEnabled, pendingCount: this.unsavedEditCount() })) {
+        return this.$modal.msgWarning(UNSAVED_BLOCK_MESSAGE)
+      }
       const identity = this.workspaceIdentity()
       getVersionSnapshot(this.currentDocumentId, row.commitId).then(res => {
         if (!sameWorkspace(this, identity)) throw new Error('历史预览响应已过期')
         if (!res || res.code !== 200 || !res.data || !res.data.content) throw new Error((res && res.msg) || '快照不存在')
         const snapshot = JSON.parse(res.data.content)
-        this.$confirm('历史版本将以只读预览方式加载。当前未提交草稿已经自动保存，是否继续？', '版本预览', {
+        const saveState = this.autoSaveEnabled === false ? '当前没有未保存修改' : '当前未提交草稿已经自动保存'
+        this.$confirm('历史版本将以只读预览方式加载。' + saveState + '，是否继续？', '版本预览', {
           confirmButtonText: '继续', cancelButtonText: '取消', type: 'warning'
         }).then(() => this.autosaveWorkingState(true)).then(() => {
           if (!sameWorkspace(this, identity)) throw new Error('工作簿已切换，取消历史预览')
@@ -2803,7 +3014,217 @@ export default {
 </script>
 
 <style lang="scss" scoped>
+.agent-report-page {
+  height: calc(100vh - 84px);
+  min-height: 600px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  background: #f4f6f9;
+  box-sizing: border-box;
+}
+
+.workspace-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.workspace-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+
+  &--warn {
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    color: #92400e;
+  }
+
+  &__text {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 500;
+  }
+}
+
+.workspace-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  flex-shrink: 0;
+
+  &__left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 220px;
+  }
+
+  &__right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+
+.header-icon-btn {
+  padding: 6px 8px !important;
+  border-color: #e5e7eb;
+  color: #4b5563;
+  border-radius: 7px;
+
+  &:hover {
+    color: #2563eb;
+    border-color: #bfdbfe;
+    background: #eff6ff;
+  }
+}
+
+.workspace-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.workspace-doc-name {
+  max-width: 220px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #111827;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.workspace-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+
+  &__label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  &--branch {
+    min-width: 0;
+    max-width: 100%;
+    background: #f3f4f6;
+    color: #374151;
+    border: 1px solid #e5e7eb;
+  }
+
+  &--dirty {
+    background: #fef3c7;
+    color: #b45309;
+    border: 1px solid #fde68a;
+  }
+
+  &--preview {
+    background: #ede9fe;
+    color: #5b21b6;
+    border: 1px solid #ddd6fe;
+  }
+}
+
+.workspace-large-tag {
+  border-radius: 999px;
+}
+
+.toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+
+  > .el-button {
+    margin-left: 0;
+  }
+}
+
+.upload-inline {
+  display: inline-flex;
+}
+
+.toolbar-divider {
+  width: 1px;
+  height: 18px;
+  background: #e5e7eb;
+  flex-shrink: 0;
+}
+
+.ai-trigger-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 8px;
+  font-weight: 500;
+  border-color: #c7d2fe;
+  color: #4338ca;
+  background: #eef2ff;
+
+  &:hover {
+    background: #e0e7ff;
+    border-color: #a5b4fc;
+    color: #3730a3;
+  }
+
+  &--active {
+    background: #4f46e5;
+    border-color: #4f46e5;
+    color: #ffffff;
+
+    &:hover {
+      background: #4338ca;
+      border-color: #4338ca;
+      color: #ffffff;
+    }
+  }
+}
+
+.ai-trigger-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.3);
+}
+
 .content-row {
+  flex: 1;
+  min-height: 0;
   display: flex;
   gap: 10px;
   align-items: stretch;
@@ -2812,16 +3233,81 @@ export default {
 .univer-container {
   flex: 1;
   min-width: 0;
-  border: 1px solid #dcdfe6;
-  border-radius: 4px;
+  min-height: 0;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
   overflow: hidden;
-  background: #fff;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
 }
 
 .univer-wrapper {
   width: 100%;
-  height: calc(100vh - 320px);
-  min-height: 500px;
+  height: 100%;
+}
+
+.workspace-statusbar {
+  height: 30px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  font-size: 12px;
+  color: #4b5563;
+  flex-shrink: 0;
+
+  &__left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  &__right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: #6b7280;
+    font-size: 11px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #9ca3af;
+  flex-shrink: 0;
+
+  &--ready {
+    background: #10b981;
+  }
+
+  &--busy {
+    background: #4f46e5;
+    box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.2);
+  }
+}
+
+.status-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status-head {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #f3f4f6;
+  font-family: Consolas, Monaco, monospace;
+  color: #374151;
 }
 
 .persist-mask {
@@ -2831,38 +3317,40 @@ export default {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(16, 24, 40, 0.46);
-  backdrop-filter: blur(2px);
+  background: rgba(15, 23, 42, 0.48);
+  backdrop-filter: blur(3px);
   cursor: wait;
 }
 
 .persist-card {
   width: 420px;
   max-width: calc(100vw - 48px);
-  padding: 30px 34px 26px;
-  border-radius: 12px;
-  background: #fff;
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.22);
+  padding: 28px 32px 24px;
+  border-radius: 14px;
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.22);
   text-align: center;
 }
 
 .persist-card__icon {
   margin-bottom: 12px;
-  color: #409eff;
+  color: #2563eb;
   font-size: 34px;
 }
 
 .persist-card__title {
-  margin-bottom: 20px;
-  color: #303133;
-  font-size: 17px;
+  margin-bottom: 16px;
+  color: #111827;
+  font-size: 16px;
   font-weight: 600;
 }
 
 .persist-card__hint {
-  margin-top: 14px;
-  color: #909399;
+  margin-top: 12px;
+  color: #6b7280;
   font-size: 12px;
+  line-height: 1.5;
 }
 
 .persist-fade-enter-active,
@@ -2877,5 +3365,80 @@ export default {
 
 .mb8 {
   margin-bottom: 8px;
+}
+
+.mono {
+  font-family: Consolas, Monaco, monospace;
+}
+
+.small {
+  font-size: 12px;
+}
+
+.hint {
+  margin: 6px 0;
+  color: #6b7280;
+}
+
+/* 复审 P3：自动保存开关（与相邻 mini 按钮同高对齐） */
+.autosave-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-height: 28px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #f9fafb;
+  border: 1px solid #e5e7eb;
+
+  &--off {
+    background: #fffbeb;
+    border-color: #fde68a;
+  }
+}
+.autosave-toggle__label {
+  white-space: nowrap;
+  color: #374151;
+  font-size: 12px;
+}
+.autosave-toggle__hint {
+  color: #b45309;
+  font-size: 12px;
+}
+
+@media (max-width: 640px) {
+  .agent-report-page {
+    height: auto;
+    min-height: calc(100vh - 84px);
+    padding: 8px;
+  }
+
+  .content-row {
+    flex: 1 0 auto;
+    flex-direction: column;
+  }
+
+  .univer-container {
+    flex: none;
+    height: 55vh;
+    min-height: 280px;
+  }
+
+  .toolbar-divider {
+    display: none;
+  }
+
+  .workspace-statusbar {
+    height: auto;
+    min-height: 30px;
+    flex-wrap: wrap;
+
+    &__right {
+      flex-wrap: wrap;
+      white-space: normal;
+    }
+  }
 }
 </style>

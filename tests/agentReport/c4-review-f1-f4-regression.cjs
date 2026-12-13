@@ -75,6 +75,8 @@ function pageOf(file) {
 }
 function pageIndex() {
   const p = pageOf(PAGE)
+  // 2026-12-11 自动保存默认改为关闭：本 spec 以既有“开启态”页面为基线，显式开启以保留原前提。
+  p.autoSaveEnabled = true
   p.persistBusy = false
   p.persistProgress = 0
   p.persistTitle = ''

@@ -44,6 +44,8 @@ function page(){
  const c=load(path.join(dir,'index.vue')).default;
  const obj=c.data();Object.entries(c.methods).forEach(([k,f])=>obj[k]=f.bind(obj));
  Object.assign(obj,{currentDocumentId:1,currentBranchId:2,headCommitId:'h',branchVersion:4,draftVersion:7,loadedRevision:'old',
+ // 2026-12-11 自动保存默认改为关闭：本 spec 的切换前保存/自动保存前提是开启态，页面夹具显式开启。
+ autoSaveEnabled:true,
  workspaceGeneration:1,loadedSnapshotFingerprint:JSON.stringify({v:'old'}),getSnapshot:()=>({v:'old'}),$nextTick:async()=>{},$modal:{msgError:()=>{},msgSuccess:()=>{}},
  runPersistTask:async(_title,fn)=>fn(()=>{}),manualCommands:[],pendingChanges:[{changeId:'old'}],pendingActions:[]});
  return obj;

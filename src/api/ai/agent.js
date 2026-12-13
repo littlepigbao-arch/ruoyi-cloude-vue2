@@ -3,10 +3,14 @@ import { getToken } from '@/utils/auth'
 
 // Stable server request/call IDs provide idempotency. Do not suppress an identical receipt retry.
 const agentHttp = axios.create({ baseURL: process.env.VUE_APP_BASE_API, timeout: 60000 })
+const TASK_REQUEST_TIMEOUT_MS = 180000
 
 export async function agentRequest(path, data, method = 'post') {
   const token = getToken()
+  // A stalled heartbeat must finish before the current two-minute lease expires.
+  const longTask = /^\/(runs|workspace)(?:[/?]|$)/.test(path) && !path.endsWith('/lease-heartbeat')
   const result = await agentHttp.request({ url: '/ai/agent' + path, method, data,
+    ...(longTask ? { timeout: TASK_REQUEST_TIMEOUT_MS } : {}),
     headers: { 'Content-Type': 'application/json', Authorization: token ? 'Bearer ' + token : '' } })
   const response = result.data
   if (!response || response.code !== 200) {
@@ -66,6 +70,8 @@ export const registerBatchPlan = request => batchRequest('/batch-plans', request
 // 创建核实 POST /ai/agent/batch-plans/resolve-create：{transportVersion:2,requestId,workbookId,branchId,requestDigest}
 export const resolveBatchPlanCreation = query => batchRequest('/batch-plans/resolve-create', query, 'post')
 export const getBatchPlan = planId => batchRequest('/batch-plans/' + encodeURIComponent(planId), null, 'get')
+export const listBatchPlans = (workbookId, branchId, page = 1, pageSize = 20) =>
+  batchRequest('/batch-plans?workbookId=' + encodeURIComponent(workbookId) + '&branchId=' + encodeURIComponent(branchId) + '&page=' + encodeURIComponent(page) + '&pageSize=' + encodeURIComponent(pageSize), null, 'get')
 // 续派 POST /ai/agent/batch-plans/{planId}/sheets/{sheetIndex}：仅版本三元组 {transportVersion:2,
 // expectedDraftVersion,expectedBranchVersion,loadedRevision}
 export const continueBatchPlanSheet = (planId, sheetIndex, versions) =>
